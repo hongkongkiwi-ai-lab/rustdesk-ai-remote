@@ -13,6 +13,11 @@ name = "librustdesk"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
+name = "headless-client"
+path = "src/bin/headless.rs"
+required-features = ["headless"]
+
+[[bin]]
 name = "naming"
 path = "src/naming.rs"
 
@@ -46,6 +51,7 @@ unix-file-copy-paste = [
     "clipboard/unix-file-copy-paste",
 ]
 screencapturekit = ["cpal/screencapturekit"]
+headless = ["tokio-tungstenite", "futures-util", "serde_json"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -56,7 +62,7 @@ hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }
 base = { path = "libs/base" }
 serde_derive = "1.0"
 serde = "1.0"
-serde_json = "1.0"
+serde_json = { version = "1.0", optional = true }
 serde_repr = "0.1"
 cfg-if = "1.0"
 lazy_static = "1.4"
@@ -89,6 +95,10 @@ totp-rs = { version = "5.4", default-features = false, features = ["gen_secret",
 stunclient = "0.4"
 kcp-sys= { git = "https://github.com/rustdesk-org/kcp-sys", branch = "rustdesk-patches" }
 reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-tls", "rustls-tls", "rustls-tls-native-roots", "gzip", "zstd"], default-features=false }
+
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.21", optional = true }
+futures-util = { version = "0.3", optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # https://github.com/rustdesk/rustdesk/discussions/10197, not use cpal on linux

@@ -1,0 +1,121 @@
+//! Headless session handler for AI-controlled remote desktop.
+//!
+//! Implements the Interface trait to provide a headless client that
+//! connects to a remote RustDesk instance and exposes video/input
+//! via the WebSocket bridge.
+
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use hbb_common::{
+    config::PeerConfig,
+    log,
+    message_proto::*,
+    rendezvous_proto::ConnType,
+    tokio::sync::mpsc,
+    Stream,
+};
+
+use crate::client::*;
+use crate::ws_bridge::WsBridge;
+
+/// Headless session that implements Interface for headless control.
+#[derive(Clone)]
+pub struct HeadlessSession {
+    id: String,
+    lc: Arc<RwLock<LoginConfigHandler>>,
+    sender: mpsc::UnboundedSender<Data>,
+    password: String,
+    bridge: Arc<WsBridge>,
+}
+
+impl HeadlessSession {
+    pub fn new(id: &str, password: &str, sender: mpsc::UnboundedSender<Data>, bridge: Arc<WsBridge>) -> Self {
+        let session = Self {
+            id: id.to_owned(),
+            sender,
+            password: password.to_owned(),
+            lc: Default::default(),
+            bridge,
+        };
+        session.lc.write().unwrap().initialize(
+            id.to_owned(),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        session
+    }
+}
+
+#[async_trait]
+impl Interface for HeadlessSession {
+    fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
+        self.lc.clone()
+    }
+
+    fn send(&self, data: Data) {
+        self.sender.send(data).ok();
+    }
+
+    fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {
+        match msgtype {
+            "input-password" => {
+                self.sender
+                    .send(Data::Login((self.password.clone(), "".to_owned(), "".to_owned(), true)))
+                    .ok();
+            }
+            msg if msg.contains("error") => {
+                log::error!("[headless] {} {}: {}", msgtype, title, text);
+            }
+            _ => {
+                log::info!("[headless] {} {}: {}", msgtype, title, text);
+            }
+        }
+    }
+
+    fn handle_login_error(&self, err: &str) -> bool {
+        handle_login_error(self.lc.clone(), err, self)
+    }
+
+    fn handle_peer_info(&self, pi: PeerInfo) {
+        self.lc.write().unwrap().handle_peer_info(&pi);
+        // Get display info from peer info
+        let w = pi.displays.first().map(|d| d.width).unwrap_or(0);
+        let h = pi.displays.first().map(|d| d.height).unwrap_or(0);
+        log::info!("[headless] Connected to peer: {}x{}", w, h);
+        self.bridge.update_screen_size(0, w, h);
+    }
+
+    async fn handle_hash(&self, pass: &str, hash: Hash, peer: &mut Stream) {
+        handle_hash(self.lc.clone(), pass, hash, self, peer).await;
+    }
+
+    async fn handle_login_from_ui(
+        &self,
+        os_username: String,
+        os_password: String,
+        password: String,
+        remember: bool,
+        peer: &mut Stream,
+    ) {
+        handle_login_from_ui(
+            self.lc.clone(),
+            os_username,
+            os_password,
+            password,
+            remember,
+            peer,
+        )
+        .await;
+    }
+
+    async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
+        handle_test_delay(t, peer).await;
+    }
+
+    fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
+}

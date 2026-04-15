@@ -86,8 +86,21 @@ impl Interface for HeadlessSession {
         // Get display info from peer info
         let w = pi.displays.first().map(|d| d.width).unwrap_or(0);
         let h = pi.displays.first().map(|d| d.height).unwrap_or(0);
-        log::info!("[headless] Connected to peer: {}x{}", w, h);
+        let platform = crate::ws_bridge::Platform::from_proto(&pi.platform);
+        log::info!("[headless] Connected to peer: {}x{} platform={}", w, h, platform);
         self.bridge.update_screen_size(0, w, h);
+        self.bridge.set_peer_platform(platform);
+        // Store full peer info as JSON
+        let displays: Vec<serde_json::Value> = pi.displays.iter().map(|d| {
+            serde_json::json!({"x": d.x, "y": d.y, "width": d.width, "height": d.height, "name": d.name, "online": d.online})
+        }).collect();
+        self.bridge.set_peer_info(serde_json::json!({
+            "username": pi.username,
+            "hostname": pi.hostname,
+            "platform": pi.platform,
+            "version": pi.version,
+            "displays": displays,
+        }));
     }
 
     async fn handle_hash(&self, pass: &str, hash: Hash, peer: &mut Stream) {

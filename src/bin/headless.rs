@@ -8,6 +8,7 @@ use librustdesk::client::{self, Client, Interface};
 use librustdesk::headless::HeadlessSession;
 use librustdesk::ws_bridge;
 use hbb_common::message_proto::KeyboardMode;
+use hbb_common::message_proto::{PointerDeviceEvent, TouchEvent};
 use hbb_common::{
     allow_err,
     config::{self, LocalConfig, Config},
@@ -301,6 +302,7 @@ async fn handle_command(
     screen_h: i32,
 ) {
     use librustdesk::client::Interface;
+    use hbb_common::message_proto::ControlKey;
     log::info!("[headless] Handling command: {:?}", std::mem::discriminant(&cmd));
     match cmd {
         ws_bridge::WsCommand::MouseMove { x, y } => {
@@ -323,6 +325,53 @@ async fn handle_command(
                 | crate::common::input::MOUSE_BUTTON_RIGHT << 3;
             client::send_mouse(down, x, y, alt, ctrl, shift, command, handler);
             client::send_mouse(up, x, y, alt, ctrl, shift, command, handler);
+        }
+        ws_bridge::WsCommand::DoubleClick { x, y, alt, ctrl, shift, command } => {
+            let down = crate::common::input::MOUSE_TYPE_DOWN
+                | crate::common::input::MOUSE_BUTTON_LEFT << 3;
+            let up = crate::common::input::MOUSE_TYPE_UP
+                | crate::common::input::MOUSE_BUTTON_LEFT << 3;
+            client::send_mouse(down, x, y, alt, ctrl, shift, command, handler);
+            client::send_mouse(up, x, y, alt, ctrl, shift, command, handler);
+            tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+            client::send_mouse(down, x, y, alt, ctrl, shift, command, handler);
+            client::send_mouse(up, x, y, alt, ctrl, shift, command, handler);
+        }
+        ws_bridge::WsCommand::MouseDown { x, y, button } => {
+            let btn = match button.as_deref() {
+                Some("right") => crate::common::input::MOUSE_BUTTON_RIGHT,
+                Some("middle") => crate::common::input::MOUSE_BUTTON_RIGHT,
+                _ => crate::common::input::MOUSE_BUTTON_LEFT,
+            };
+            let down = crate::common::input::MOUSE_TYPE_DOWN | btn << 3;
+            client::send_mouse(down, x, y, false, false, false, false, handler);
+        }
+        ws_bridge::WsCommand::MouseUp { x, y, button } => {
+            let btn = match button.as_deref() {
+                Some("right") => crate::common::input::MOUSE_BUTTON_RIGHT,
+                Some("middle") => crate::common::input::MOUSE_BUTTON_RIGHT,
+                _ => crate::common::input::MOUSE_BUTTON_LEFT,
+            };
+            let up = crate::common::input::MOUSE_TYPE_UP | btn << 3;
+            client::send_mouse(up, x, y, false, false, false, false, handler);
+        }
+        ws_bridge::WsCommand::Drag { x1, y1, x2, y2, duration_ms } => {
+            let down = crate::common::input::MOUSE_TYPE_DOWN
+                | crate::common::input::MOUSE_BUTTON_LEFT << 3;
+            let up = crate::common::input::MOUSE_TYPE_UP
+                | crate::common::input::MOUSE_BUTTON_LEFT << 3;
+            client::send_mouse(down, x1, y1, false, false, false, false, handler);
+            let steps = 30;
+            let dur = duration_ms.unwrap_or(300);
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let mx = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
+                let my = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
+                client::send_mouse(
+                    crate::common::input::MOUSE_TYPE_MOVE, mx, my, false, false, false, false, handler);
+                tokio::time::sleep(tokio::time::Duration::from_millis(dur / steps as u64)).await;
+            }
+            client::send_mouse(up, x2, y2, false, false, false, false, handler);
         }
         ws_bridge::WsCommand::KeyDown { key: k } => {
             let mut ke = KeyEvent::new();
@@ -358,10 +407,100 @@ async fn handle_command(
             let mut msg = Message::new(); msg.set_key_event(ke);
             handler.send(client::Data::Message(msg));
         }
+        ws_bridge::WsCommand::Hotkey { key, modifiers, press: _ } => {
+            // Parse key name to ControlKey enum variant
+            let ck = match ws_bridge::WsBridge::parse_control_key(&key) {
+                Some(v) => v,
+                None => {
+                    log::error!("[headless] Unknown ControlKey: {}", key);
+                    return;
+                }
+            };
+            // Parse modifier names to ControlKey enum variants
+            let mods: Vec<_> = modifiers.iter()
+                .filter_map(|m| ws_bridge::WsBridge::parse_modifier(m))
+                .collect();
+            // Send key down with modifiers
+            let mut ke_down = KeyEvent::new();
+            ke_down.set_control_key(ck);
+            ke_down.down = true;
+            for m in &mods {
+                ke_down.modifiers.push((*m).into());
+            }
+            let mut msg_down = Message::new();
+            msg_down.set_key_event(ke_down);
+            handler.send(client::Data::Message(msg_down));
+            // Send key up
+            let mut ke_up = KeyEvent::new();
+            ke_up.set_control_key(ck);
+            ke_up.down = false;
+            let mut msg_up = Message::new();
+            msg_up.set_key_event(ke_up);
+            handler.send(client::Data::Message(msg_up));
+        }
+        ws_bridge::WsCommand::NamedKey { key } => {
+            let ck = match ws_bridge::WsBridge::parse_control_key(&key) {
+                Some(v) => v,
+                None => {
+                    log::error!("[headless] Unknown ControlKey: {}", key);
+                    return;
+                }
+            };
+            let mut ke_down = KeyEvent::new();
+            ke_down.set_control_key(ck);
+            ke_down.down = true;
+            let mut msg_down = Message::new();
+            msg_down.set_key_event(ke_down);
+            handler.send(client::Data::Message(msg_down));
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            let mut ke_up = KeyEvent::new();
+            ke_up.set_control_key(ck);
+            ke_up.down = false;
+            let mut msg_up = Message::new();
+            msg_up.set_key_event(ke_up);
+            handler.send(client::Data::Message(msg_up));
+        }
+        ws_bridge::WsCommand::TouchStart { x, y } => {
+            let mut ps = TouchPanStart::new();
+            ps.x = x;
+            ps.y = y;
+            let mut touch = TouchEvent::new();
+            touch.set_pan_start(ps);
+            let mut pde = PointerDeviceEvent::new();
+            pde.set_touch_event(touch);
+            let mut msg = Message::new();
+            msg.set_pointer_device_event(pde);
+            handler.send(client::Data::Message(msg));
+        }
+        ws_bridge::WsCommand::TouchMove { x, y } => {
+            let mut pu = TouchPanUpdate::new();
+            pu.x = x;
+            pu.y = y;
+            let mut touch = TouchEvent::new();
+            touch.set_pan_update(pu);
+            let mut pde = PointerDeviceEvent::new();
+            pde.set_touch_event(touch);
+            let mut msg = Message::new();
+            msg.set_pointer_device_event(pde);
+            handler.send(client::Data::Message(msg));
+        }
+        ws_bridge::WsCommand::TouchEnd { x, y } => {
+            let mut pe = TouchPanEnd::new();
+            pe.x = x;
+            pe.y = y;
+            let mut touch = TouchEvent::new();
+            touch.set_pan_end(pe);
+            let mut pde = PointerDeviceEvent::new();
+            pde.set_touch_event(touch);
+            let mut msg = Message::new();
+            msg.set_pointer_device_event(pde);
+            handler.send(client::Data::Message(msg));
+        }
         ws_bridge::WsCommand::Scroll { x, y, dy: _, .. } => {
             let mask = crate::common::input::MOUSE_TYPE_WHEEL;
             client::send_mouse(mask, x, y, false, false, false, false, handler);
         }
+        // ScreenSize and PeerInfo handled by ws_bridge directly
         _ => {}
     }
 }

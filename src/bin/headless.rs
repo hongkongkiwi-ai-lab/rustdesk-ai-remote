@@ -109,6 +109,7 @@ fn main() {
                 handler.update_direct(Some(direct));
 
                 let mut authenticated = false;
+                let mut waiting_for_accept = false;
                 let mut screen_w: i32 = 0;
                 let mut screen_h: i32 = 0;
                 // Buffer for VP8 frames (keyframe + subsequent frames)
@@ -116,8 +117,9 @@ fn main() {
                 let mut last_screenshot_path = String::new();
 
                 loop {
+                    let read_timeout_ms: u64 = if waiting_for_accept && !authenticated { 120_000 } else { config::READ_TIMEOUT };
                     tokio::select! {
-                        res = timeout(config::READ_TIMEOUT, stream.next()) => {
+                        res = timeout(read_timeout_ms, stream.next()) => {
                             match res {
                                 Err(_) => {
                                     log::error!("[headless] Read timeout");
@@ -134,9 +136,15 @@ fn main() {
                                             Some(message::Union::LoginResponse(lr)) => {
                                                 match lr.union {
                                                     Some(login_response::Union::Error(err)) => {
-                                                        log::error!("[headless] Login error: {}", err);
-                                                        if !handler.handle_login_error(&err) {
-                                                            break;
+                                                        if err.contains("NO_PASSWORD_ACCESS") || err.contains("wait-remote-accept") {
+                                                            log::info!("[headless] Waiting for remote user to accept connection...");
+                                                            waiting_for_accept = true;
+                                                            handler.handle_login_error(&err);
+                                                        } else {
+                                                            log::error!("[headless] Login error: {}", err);
+                                                            if !handler.handle_login_error(&err) {
+                                                                break;
+                                                            }
                                                         }
                                                     }
                                                     Some(login_response::Union::PeerInfo(pi)) => {

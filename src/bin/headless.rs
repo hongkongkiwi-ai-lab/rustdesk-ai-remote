@@ -90,6 +90,8 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async move {
         let bridge = Arc::new(ws_bridge::WsBridge::new());
+        bridge.set_target(id);
+        bridge.set_server(&server);
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<ws_bridge::WsCommand>();
         bridge.set_command_sender(command_tx);
 
@@ -104,7 +106,9 @@ fn main() {
         match Client::start(id, &key, &token, ConnType::DEFAULT_CONN, handler.clone()).await {
             Err(err) => {
                 log::error!("[headless] Connection failed: {}", err);
-                return;
+                // Keep serving the WebSocket API so the failure can be read with `status`.
+                bridge.set_disconnected(&format!("Connection failed: {}", err));
+                std::future::pending::<()>().await;
             }
             Ok(((mut stream, direct, _pk, _kcp, _stream_type), (_feedback, _rendezvous_server))) => {
                 log::info!("[headless] TCP connected, direct={}, authenticating...", direct);
@@ -117,6 +121,7 @@ fn main() {
                 // Buffer for VP8 frames (keyframe + subsequent frames)
                 let mut vp8_buffer: Vec<(Vec<u8>, i64)> = Vec::new();
                 let mut last_screenshot_path = String::new();
+                let mut disconnect_reason = String::new();
 
                 loop {
                     let read_timeout_ms: u64 = if waiting_for_accept && !authenticated { 120_000 } else { config::READ_TIMEOUT };
@@ -124,7 +129,13 @@ fn main() {
                         res = timeout(read_timeout_ms, stream.next()) => {
                             match res {
                                 Err(_) => {
-                                    log::error!("[headless] Read timeout");
+                                    if waiting_for_accept && !authenticated {
+                                        log::error!("[headless] Timeout waiting for the remote user to accept");
+                                        disconnect_reason = "Timeout waiting for the remote user to accept".to_string();
+                                    } else {
+                                        log::error!("[headless] Read timeout");
+                                        disconnect_reason = "Read timeout".to_string();
+                                    }
                                     break;
                                 }
                                 Ok(Some(Ok(bytes))) => {
@@ -141,10 +152,12 @@ fn main() {
                                                         if err.contains("NO_PASSWORD_ACCESS") || err.contains("wait-remote-accept") {
                                                             log::info!("[headless] Waiting for remote user to accept connection...");
                                                             waiting_for_accept = true;
+                                                            bridge.set_state(ws_bridge::ConnState::AwaitingAccept);
                                                             handler.handle_login_error(&err);
                                                         } else {
                                                             log::error!("[headless] Login error: {}", err);
                                                             if !handler.handle_login_error(&err) {
+                                                                disconnect_reason = format!("Login error: {}", err);
                                                                 break;
                                                             }
                                                         }
@@ -229,10 +242,12 @@ fn main() {
                                 }
                                 Ok(Some(Err(err))) => {
                                     log::error!("[headless] Stream error: {}", err);
+                                    disconnect_reason = format!("Stream error: {}", err);
                                     break;
                                 }
                                 Ok(None) => {
                                     log::info!("[headless] Stream closed");
+                                    disconnect_reason = "Stream closed".to_string();
                                     break;
                                 }
                             }
@@ -267,6 +282,7 @@ fn main() {
                                 }
                                 Some(client::Data::Close) | None => {
                                     log::info!("[headless] Session closed");
+                                    disconnect_reason = "Session closed".to_string();
                                     break;
                                 }
                                 Some(client::Data::Login((os_user, os_pass, pass, remember))) => {
@@ -279,6 +295,11 @@ fn main() {
                         }
                     }
                 }
+                // The session loop ended: report why, and keep serving the
+                // WebSocket API (until the process is killed) so that the
+                // `status` reply can be read.
+                bridge.set_disconnected(&disconnect_reason);
+                std::future::pending::<()>().await;
             }
         }
     });

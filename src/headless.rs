@@ -77,7 +77,13 @@ impl Interface for HeadlessSession {
         }
     }
 
+    fn update_direct(&self, direct: Option<bool>) {
+        self.lc.write().unwrap().direct = direct;
+        self.bridge.set_direct(direct);
+    }
+
     fn handle_login_error(&self, err: &str) -> bool {
+        self.bridge.set_login_error(Some(err.to_owned()));
         handle_login_error(self.lc.clone(), err, self)
     }
 
@@ -88,6 +94,9 @@ impl Interface for HeadlessSession {
         let h = pi.displays.first().map(|d| d.height).unwrap_or(0);
         let platform = crate::ws_bridge::Platform::from_proto(&pi.platform);
         log::info!("[headless] Connected to peer: {}x{} platform={}", w, h, platform);
+        // Peer info is only sent after successful login
+        self.bridge.set_login_error(None);
+        self.bridge.set_state(crate::ws_bridge::ConnState::Connected);
         self.bridge.update_screen_size(0, w, h);
         self.bridge.set_peer_platform(platform);
         // Store full peer info as JSON

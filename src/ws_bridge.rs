@@ -117,6 +117,9 @@ pub enum WsCommand {
     /// Get screen size.
     #[serde(rename = "screensize")]
     ScreenSize,
+    /// Get the session status (state, peer, screen, freshness).
+    #[serde(rename = "status")]
+    Status,
     /// Take screenshot.
     /// Optional fields: `max_width` (downscale keeping aspect ratio, 0/absent =
     /// original size), `format` ("jpeg", default, or "png").
@@ -157,6 +160,39 @@ struct FrameState {
 }
 
 
+/// Connection state of the headless session, as reported by the `status` command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConnState {
+    /// No TCP connection to the peer yet (rendezvous, hole punching, relay, handshake).
+    Connecting,
+    /// Login was attempted and we are waiting for the remote user to accept.
+    AwaitingAccept,
+    /// Authenticated: peer info received, input is forwarded.
+    Connected,
+    /// The session ended (or could not be set up); `disconnect_reason` says why if known.
+    Disconnected,
+}
+
+impl std::fmt::Display for ConnState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connecting => write!(f, "connecting"),
+            Self::AwaitingAccept => write!(f, "awaiting_accept"),
+            Self::Connected => write!(f, "connected"),
+            Self::Disconnected => write!(f, "disconnected"),
+        }
+    }
+}
+
+/// Status of the session as tracked by the bridge.
+#[derive(Default)]
+struct SessionStatus {
+    state: Option<ConnState>,
+    direct: Option<bool>,
+    login_error: Option<String>,
+    disconnect_reason: Option<String>,
+}
+
 /// Shared state for the WS bridge.
 #[derive(Clone)]
 pub struct WsBridge {
@@ -165,6 +201,9 @@ pub struct WsBridge {
     peer_platform: Arc<RwLock<Platform>>,
     peer_info: Arc<RwLock<serde_json::Value>>,
     frame: Arc<Mutex<FrameState>>,
+    target_id: Arc<RwLock<Option<String>>>,
+    server: Arc<RwLock<Option<String>>>,
+    status: Arc<RwLock<SessionStatus>>,
 }
 
 impl WsBridge {
@@ -175,6 +214,9 @@ impl WsBridge {
             peer_platform: Arc::new(RwLock::new(Platform::Unknown)),
             peer_info: Arc::new(RwLock::new(serde_json::json!({}))),
             frame: Arc::new(Mutex::new(FrameState::default())),
+            target_id: Arc::new(RwLock::new(None)),
+            server: Arc::new(RwLock::new(None)),
+            status: Arc::new(RwLock::new(SessionStatus::default())),
         }
     }
 
@@ -212,6 +254,77 @@ impl WsBridge {
 
     pub fn get_peer_info(&self) -> serde_json::Value {
         self.peer_info.read().unwrap().clone()
+    }
+
+    /// Record the target peer ID we are connecting to.
+    pub fn set_target(&self, id: &str) {
+        *self.target_id.write().unwrap() = Some(id.to_owned());
+    }
+
+    /// Record the rendezvous server that was configured for this session.
+    pub fn set_server(&self, server: &str) {
+        *self.server.write().unwrap() = if server.is_empty() { None } else { Some(server.to_owned()) };
+    }
+
+    pub fn set_state(&self, state: ConnState) {
+        self.status.write().unwrap().state = Some(state);
+    }
+
+    pub fn get_state(&self) -> ConnState {
+        self.status.read().unwrap().state.unwrap_or(ConnState::Connecting)
+    }
+
+    /// True once the session is authenticated and input is forwarded.
+    pub fn is_connected(&self) -> bool {
+        self.get_state() == ConnState::Connected
+    }
+
+    /// Record whether the connection is direct (true), relayed (false) or not yet known (None).
+    pub fn set_direct(&self, direct: Option<bool>) {
+        self.status.write().unwrap().direct = direct;
+    }
+
+    /// Record the latest login error text from the peer (None clears it).
+    pub fn set_login_error(&self, err: Option<String>) {
+        self.status.write().unwrap().login_error = err;
+    }
+
+    /// Mark the session as disconnected, with the reason if known.
+    pub fn set_disconnected(&self, reason: &str) {
+        let mut status = self.status.write().unwrap();
+        if status.state != Some(ConnState::Disconnected) {
+            status.state = Some(ConnState::Disconnected);
+            status.disconnect_reason = if reason.is_empty() { None } else { Some(reason.to_owned()) };
+        }
+    }
+
+    /// Build the reply to a `status` request.
+    pub fn status_reply(&self) -> serde_json::Value {
+        let status = self.status.read().unwrap();
+        let platform = self.get_peer_platform();
+        let platform = if platform == Platform::Unknown {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(platform.to_string())
+        };
+        let screen = self.get_screen_size(0).map(|(w, h)| serde_json::json!([w, h])).unwrap_or(serde_json::Value::Null);
+        let target_id = self.target_id.read().unwrap().clone();
+        let server = self.server.read().unwrap().clone();
+        let mut resp = serde_json::json!({
+            "type": "status",
+            "state": status.state.unwrap_or(ConnState::Connecting).to_string(),
+            "target_id": target_id,
+            "server": server,
+            "direct": status.direct,
+            "peer_platform": platform,
+            "screen": screen,
+            "last_frame_age_ms": self.last_frame_age_ms(),
+            "login_error": status.login_error.clone(),
+        });
+        if let Some(reason) = &status.disconnect_reason {
+            resp["disconnect_reason"] = serde_json::Value::String(reason.clone());
+        }
+        resp
     }
 
     /// Record that a video frame batch (w x h) was just received.
@@ -436,8 +549,15 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                         .await;
                                         let resp = match res {
                                             Ok(Ok(v)) => v,
-                                            Ok(Err(msg)) | Err(msg) => serde_json::json!({"type": "error", "message": msg}),
+                                            Ok(Err(msg)) => serde_json::json!({"type": "error", "message": msg}),
+                                            Err(e) => serde_json::json!({"type": "error", "message": format!("Screenshot task failed: {}", e)}),
                                         };
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::Status => {
+                                        let resp = bridge.status_reply();
                                         if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
                                             return;
                                         }

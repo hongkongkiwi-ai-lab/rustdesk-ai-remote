@@ -62,6 +62,7 @@ fn main() {
         .arg(clap::Arg::new("password").long("password").short('P').help("Remote password"))
         .arg(clap::Arg::new("key").long("key").short('k').default_value(""))
         .arg(clap::Arg::new("ws-port").long("ws-port").default_value("8080"))
+        .arg(clap::Arg::new("ws-bind").long("ws-bind").default_value("127.0.0.1").help("WebSocket API bind address (default 127.0.0.1; 0.0.0.0 = all interfaces, no auth)"))
         .arg(clap::Arg::new("server").long("server").short('s').help("RustDesk rendezvous server (host:port)"))
         .get_matches();
 
@@ -72,6 +73,7 @@ fn main() {
     let password = matches.get_one::<String>("password").cloned().unwrap_or_default();
     let ws_port: u16 = matches.get_one::<String>("ws-port").unwrap().parse().unwrap_or(8080);
     let key = matches.get_one::<String>("key").cloned().unwrap_or_default();
+    let ws_bind = matches.get_one::<String>("ws-bind").cloned().unwrap_or_else(|| "127.0.0.1".to_owned());
     let server = matches.get_one::<String>("server").cloned().unwrap_or_default();
     let token = LocalConfig::get_option("access_token");
 
@@ -93,7 +95,7 @@ fn main() {
 
         let bridge_for_ws = (*bridge).clone();
         tokio::spawn(async move {
-            ws_bridge::start_ws_server(bridge_for_ws, ws_port).await;
+            ws_bridge::start_ws_server(bridge_for_ws, &ws_bind, ws_port).await;
         });
 
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();

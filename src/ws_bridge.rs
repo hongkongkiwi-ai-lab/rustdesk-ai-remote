@@ -256,9 +256,13 @@ impl WsBridge {
     }
 }
 
-/// Start the WebSocket server on the given port.
-pub async fn start_ws_server(bridge: WsBridge, port: u16) {
-    let addr = format!("0.0.0.0:{}", port);
+/// Start the WebSocket server on the given bind address and port.
+///
+/// `bind_addr` is normally `127.0.0.1`; pass `0.0.0.0` to listen on all
+/// interfaces (the API has no authentication, so only do that behind a
+/// trusted proxy).
+pub async fn start_ws_server(bridge: WsBridge, bind_addr: &str, port: u16) {
+    let addr = format!("{}:{}", bind_addr, port);
     log::info!("[ws_bridge] Starting WebSocket server on {}", addr);
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {

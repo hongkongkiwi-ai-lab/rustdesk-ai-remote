@@ -318,8 +318,10 @@ fn decode_latest_frame(frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str
     let ivf_path = ws_bridge::frame_ivf_path();
     write_ivf(&ivf_path, frames, w, h)?;
     // Write to a temp file and rename, so a concurrent screenshot request
-    // never reads a half-written image.
-    let tmp_path = format!("{}.tmp.{}", out_path, std::process::id());
+    // never reads a half-written image. The temp name must keep an image
+    // extension: ffmpeg picks the output format from it, and a name ending in
+    // the pid ("...png.tmp.<pid>") fails with "Invalid argument".
+    let tmp_path = format!("{}.tmp{}.png", out_path, std::process::id());
     let output = std::process::Command::new("ffmpeg")
         .args(["-y", "-i", &ivf_path, "-vframes", "1", "-update", "1", &tmp_path])
         .output()?;

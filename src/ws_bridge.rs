@@ -432,8 +432,8 @@ impl WsBridge {
 
     /// Parse a modifier name to ControlKey enum value.
     /// Returns the ControlKey enum variant.
-    pub fn parse_modifier(name: &str) -> Option<hbb_common::message_proto::ControlKey> {
-        use hbb_common::message_proto::ControlKey;
+    pub fn parse_modifier(name: &str) -> Option<base::message_proto::ControlKey> {
+        use base::message_proto::ControlKey;
         match name.to_lowercase().as_str() {
             "ctrl" | "control" => Some(ControlKey::Control),
             "alt" | "menu" => Some(ControlKey::Alt),
@@ -449,8 +449,8 @@ impl WsBridge {
 
     /// Parse a key name to ControlKey enum value.
     /// Returns the ControlKey enum variant.
-    pub fn parse_control_key(name: &str) -> Option<hbb_common::message_proto::ControlKey> {
-        use hbb_common::message_proto::ControlKey;
+    pub fn parse_control_key(name: &str) -> Option<base::message_proto::ControlKey> {
+        use base::message_proto::ControlKey;
         match name.to_lowercase().as_str() {
             "enter" | "return" => Some(ControlKey::Return),
             "tab" => Some(ControlKey::Tab),

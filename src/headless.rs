@@ -10,11 +10,12 @@ use async_trait::async_trait;
 use hbb_common::{
     config::PeerConfig,
     log,
-    message_proto::*,
     rendezvous_proto::ConnType,
     tokio::sync::mpsc,
     Stream,
 };
+// hbb_common no longer re-exports the protobuf modules; they live in the base crate now.
+use base::message_proto::*;
 
 use crate::client::*;
 use crate::ws_bridge::WsBridge;
@@ -46,6 +47,7 @@ impl HeadlessSession {
             None,
             None,
             None,
+            "",
         );
         session
     }
@@ -112,8 +114,14 @@ impl Interface for HeadlessSession {
         }));
     }
 
-    async fn handle_hash(&self, pass: &str, hash: Hash, peer: &mut Stream) {
-        handle_hash(self.lc.clone(), pass, hash, self, peer).await;
+    async fn handle_hash(
+        &self,
+        pass: &str,
+        hash: Hash,
+        trust: &mut crate::trusted_devices::client::Session,
+        peer: &mut Stream,
+    ) -> bool {
+        handle_hash(self.lc.clone(), pass, hash, self, trust, peer).await
     }
 
     async fn handle_login_from_ui(
@@ -122,6 +130,7 @@ impl Interface for HeadlessSession {
         os_password: String,
         password: String,
         remember: bool,
+        trust: &mut crate::trusted_devices::client::Session,
         peer: &mut Stream,
     ) {
         handle_login_from_ui(
@@ -130,9 +139,11 @@ impl Interface for HeadlessSession {
             os_password,
             password,
             remember,
+            trust,
             peer,
         )
-        .await;
+        .await
+        .ok();
     }
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {

@@ -51,7 +51,8 @@ unix-file-copy-paste = [
     "clipboard/unix-file-copy-paste",
 ]
 screencapturekit = ["cpal/screencapturekit"]
-headless = ["tokio-tungstenite", "futures-util", "serde_json"]
+# clap was dropped upstream together with the removed cli feature (37141afec); headless-client still parses its flags with it.
+headless = ["tokio-tungstenite", "futures-util", "serde_json", "clap"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -99,6 +100,7 @@ reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-t
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.21", optional = true }
 futures-util = { version = "0.3", optional = true }
+clap = { version = "4.2", optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # https://github.com/rustdesk/rustdesk/discussions/10197, not use cpal on linux

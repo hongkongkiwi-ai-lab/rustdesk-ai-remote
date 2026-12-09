@@ -162,42 +162,42 @@ fn headless_main(id: &str, password: &str, key: String, token: String, ws_port: 
                                     client::send_mouse(up, x, y, alt, ctrl, shift, command, &handler);
                                 }
                                 Some(ws_bridge::WsCommand::KeyDown { key: k }) => {
-                                    let mut ke = hbb_common::message_proto::KeyEvent::new();
+                                    let mut ke = base::message_proto::KeyEvent::new();
                                     ke.set_key(k);
                                     ke.press = true;
-                                    let mut msg = hbb_common::message_proto::Message::new();
+                                    let mut msg = base::message_proto::Message::new();
                                     msg.set_key_event(ke);
                                     handler.send(Data::Message(msg));
                                 }
                                 Some(ws_bridge::WsCommand::KeyUp { key: k }) => {
-                                    let mut ke = hbb_common::message_proto::KeyEvent::new();
+                                    let mut ke = base::message_proto::KeyEvent::new();
                                     ke.set_key(k);
                                     ke.press = false;
-                                    let mut msg = hbb_common::message_proto::Message::new();
+                                    let mut msg = base::message_proto::Message::new();
                                     msg.set_key_event(ke);
                                     handler.send(Data::Message(msg));
                                 }
                                 Some(ws_bridge::WsCommand::KeyPress { key: k }) => {
                                     // down
-                                    let mut ke1 = hbb_common::message_proto::KeyEvent::new();
+                                    let mut ke1 = base::message_proto::KeyEvent::new();
                                     ke1.set_key(k.clone());
                                     ke1.press = true;
-                                    let mut msg1 = hbb_common::message_proto::Message::new();
+                                    let mut msg1 = base::message_proto::Message::new();
                                     msg1.set_key_event(ke1);
                                     handler.send(Data::Message(msg1));
                                     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
                                     // up
-                                    let mut ke2 = hbb_common::message_proto::KeyEvent::new();
+                                    let mut ke2 = base::message_proto::KeyEvent::new();
                                     ke2.set_key(k);
                                     ke2.press = false;
-                                    let mut msg2 = hbb_common::message_proto::Message::new();
+                                    let mut msg2 = base::message_proto::Message::new();
                                     msg2.set_key_event(ke2);
                                     handler.send(Data::Message(msg2));
                                 }
                                 Some(ws_bridge::WsCommand::Type { text }) => {
-                                    let mut ke = hbb_common::message_proto::KeyEvent::new();
+                                    let mut ke = base::message_proto::KeyEvent::new();
                                     ke.set_seq(text);
-                                    let mut msg = hbb_common::message_proto::Message::new();
+                                    let mut msg = base::message_proto::Message::new();
                                     msg.set_key_event(ke);
                                     handler.send(Data::Message(msg));
                                 }

@@ -7,14 +7,13 @@ use librustdesk::*;
 use librustdesk::client::{self, Client, Interface};
 use librustdesk::headless::HeadlessSession;
 use librustdesk::ws_bridge;
-use hbb_common::message_proto::KeyboardMode;
-use hbb_common::message_proto::{PointerDeviceEvent, TouchEvent};
+use base::message_proto::KeyboardMode;
+use base::message_proto::{PointerDeviceEvent, TouchEvent};
 use hbb_common::{
     allow_err,
     config::{self, LocalConfig, Config},
     futures::SinkExt,
     log,
-    message_proto::*,
     protobuf::{Message as _, EnumOrUnknown},
     rendezvous_proto::ConnType,
     tcp,
@@ -22,6 +21,8 @@ use hbb_common::{
     tokio,
     ResultType, Stream,
 };
+// hbb_common no longer re-exports the protobuf modules; they live in the base crate now.
+use base::message_proto::*;
 
 /// Write VP8 frames to an IVF file for ffmpeg decoding
 fn write_ivf(path: &str, frames: &[(Vec<u8>, i64)], width: i32, height: i32) -> std::io::Result<()> {
@@ -144,7 +145,7 @@ fn main() {
                                         match msg_in.union {
                                             Some(message::Union::Hash(hash)) => {
                                                 log::info!("[headless] Got hash challenge, authenticating...");
-                                                handler.handle_hash(&password, hash, &mut stream).await;
+                                                handler.handle_hash(&password, hash, &mut Default::default(), &mut stream).await;
                                             }
                                             Some(message::Union::LoginResponse(lr)) => {
                                                 match lr.union {
@@ -287,7 +288,7 @@ fn main() {
                                 }
                                 Some(client::Data::Login((os_user, os_pass, pass, remember))) => {
                                     handler.handle_login_from_ui(
-                                        os_user, os_pass, pass, remember, &mut stream
+                                        os_user, os_pass, pass, remember, &mut Default::default(), &mut stream
                                     ).await;
                                 }
                                 _ => {}
@@ -367,7 +368,7 @@ async fn handle_command(
     screen_h: i32,
 ) {
     use librustdesk::client::Interface;
-    use hbb_common::message_proto::ControlKey;
+    use base::message_proto::ControlKey;
     log::info!("[headless] Handling command: {:?}", std::mem::discriminant(&cmd));
     if let Some((x, y)) = command_pos(&cmd) {
         bridge.set_pointer(x, y);

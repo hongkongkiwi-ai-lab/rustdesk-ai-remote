@@ -408,6 +408,8 @@ async fn handle_command(
         ws_bridge::WsCommand::MouseDown { x, y, button } => {
             let btn = match button.as_deref() {
                 Some("right") => crate::common::input::MOUSE_BUTTON_RIGHT,
+                // KNOWN BUG (left unfixed): "middle" maps to the RIGHT button.
+                // crate::common::input has no MOUSE_BUTTON_MIDDLE constant.
                 Some("middle") => crate::common::input::MOUSE_BUTTON_RIGHT,
                 _ => crate::common::input::MOUSE_BUTTON_LEFT,
             };
@@ -417,6 +419,8 @@ async fn handle_command(
         ws_bridge::WsCommand::MouseUp { x, y, button } => {
             let btn = match button.as_deref() {
                 Some("right") => crate::common::input::MOUSE_BUTTON_RIGHT,
+                // KNOWN BUG (left unfixed): "middle" maps to the RIGHT button.
+                // crate::common::input has no MOUSE_BUTTON_MIDDLE constant.
                 Some("middle") => crate::common::input::MOUSE_BUTTON_RIGHT,
                 _ => crate::common::input::MOUSE_BUTTON_LEFT,
             };

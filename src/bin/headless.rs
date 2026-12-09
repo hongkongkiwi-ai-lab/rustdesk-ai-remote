@@ -260,7 +260,7 @@ fn main() {
                                 Some(cmd) => {
                                     if authenticated {
                                         // Handle screenshot request specially
-                                        handle_command(cmd, &handler, &mut stream, &vp8_buffer, screen_w, screen_h).await;
+                                        handle_command(cmd, &handler, &bridge, &mut stream, &vp8_buffer, screen_w, screen_h).await;
                                     }
                                 }
                                 None => {
@@ -335,9 +335,32 @@ fn decode_latest_frame(frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str
     Ok(true)
 }
 
+/// Mouse button bit for the middle button in the MouseEvent mask.
+/// `crate::common::input` defines no constant for it; the value is the one
+/// documented on `client::send_mouse` ("buttons, 1: left, 2: right, 4: middle").
+const MOUSE_BUTTON_MIDDLE: i32 = 0x04;
+
+/// Last position targeted by a mouse command, used when a command has no
+/// coordinates of its own.
+fn command_pos(cmd: &ws_bridge::WsCommand) -> Option<(i32, i32)> {
+    use ws_bridge::WsCommand as C;
+    Some(match cmd {
+        C::MouseMove { x, y }
+        | C::Click { x, y, .. }
+        | C::RightClick { x, y, .. }
+        | C::DoubleClick { x, y, .. }
+        | C::MouseDown { x, y, .. }
+        | C::MouseUp { x, y, .. }
+        | C::Scroll { x, y, .. } => (*x, *y),
+        C::Drag { x2, y2, .. } => (*x2, *y2),
+        _ => return None,
+    })
+}
+
 async fn handle_command(
     cmd: ws_bridge::WsCommand,
     handler: &HeadlessSession,
+    bridge: &ws_bridge::WsBridge,
     stream: &mut Stream,
     vp8_buffer: &[(Vec<u8>, i64)],
     screen_w: i32,
@@ -346,6 +369,9 @@ async fn handle_command(
     use librustdesk::client::Interface;
     use hbb_common::message_proto::ControlKey;
     log::info!("[headless] Handling command: {:?}", std::mem::discriminant(&cmd));
+    if let Some((x, y)) = command_pos(&cmd) {
+        bridge.set_pointer(x, y);
+    }
     match cmd {
         ws_bridge::WsCommand::MouseMove { x, y } => {
             client::send_mouse(
@@ -542,7 +568,31 @@ async fn handle_command(
             let mask = crate::common::input::MOUSE_TYPE_WHEEL;
             client::send_mouse(mask, x, y, false, false, false, false, handler);
         }
-        // ScreenSize and PeerInfo handled by ws_bridge directly
+        ws_bridge::WsCommand::ReleaseAll => {
+            let (x, y) = bridge.get_pointer();
+            // Key-up for every modifier name accepted by `hotkey`.
+            for name in ["ctrl", "alt", "shift", "meta", "rctrl", "ralt", "rshift", "rwin"] {
+                if let Some(ck) = ws_bridge::WsBridge::parse_modifier(name) {
+                    let mut ke = KeyEvent::new();
+                    ke.set_control_key(ck);
+                    ke.down = false;
+                    let mut msg = Message::new();
+                    msg.set_key_event(ke);
+                    handler.send(client::Data::Message(msg));
+                }
+            }
+            // Mouse-up for left, right and middle, at the last known pointer position.
+            for btn in [
+                crate::common::input::MOUSE_BUTTON_LEFT,
+                crate::common::input::MOUSE_BUTTON_RIGHT,
+                MOUSE_BUTTON_MIDDLE,
+            ] {
+                client::send_mouse(
+                    crate::common::input::MOUSE_TYPE_UP | btn << 3,
+                    x, y, false, false, false, false, handler);
+            }
+        }
+        // ScreenSize, PeerInfo, Status and Screenshot are handled by ws_bridge directly
         _ => {}
     }
 }

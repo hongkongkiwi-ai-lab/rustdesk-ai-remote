@@ -120,6 +120,9 @@ pub enum WsCommand {
     /// Get the session status (state, peer, screen, freshness).
     #[serde(rename = "status")]
     Status,
+    /// Release all modifiers and mouse buttons (key-up / mouse-up for each).
+    #[serde(rename = "release_all")]
+    ReleaseAll,
     /// Take screenshot.
     /// Optional fields: `max_width` (downscale keeping aspect ratio, 0/absent =
     /// original size), `format` ("jpeg", default, or "png").
@@ -204,6 +207,7 @@ pub struct WsBridge {
     target_id: Arc<RwLock<Option<String>>>,
     server: Arc<RwLock<Option<String>>>,
     status: Arc<RwLock<SessionStatus>>,
+    pointer: Arc<RwLock<(i32, i32)>>,
 }
 
 impl WsBridge {
@@ -217,6 +221,7 @@ impl WsBridge {
             target_id: Arc::new(RwLock::new(None)),
             server: Arc::new(RwLock::new(None)),
             status: Arc::new(RwLock::new(SessionStatus::default())),
+            pointer: Arc::new(RwLock::new((0, 0))),
         }
     }
 
@@ -296,6 +301,16 @@ impl WsBridge {
             status.state = Some(ConnState::Disconnected);
             status.disconnect_reason = if reason.is_empty() { None } else { Some(reason.to_owned()) };
         }
+    }
+
+    /// Record the last position a mouse command was sent to.
+    pub fn set_pointer(&self, x: i32, y: i32) {
+        *self.pointer.write().unwrap() = (x, y);
+    }
+
+    /// The last position a mouse command was sent to, (0, 0) if none was sent.
+    pub fn get_pointer(&self) -> (i32, i32) {
+        *self.pointer.read().unwrap()
     }
 
     /// Build the reply to a `status` request.
@@ -539,6 +554,13 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                             Ok(cmd) => {
                                 match &cmd {
                                     WsCommand::Screenshot { max_width, format } => {
+                                        if !bridge.is_connected() {
+                                            let err = serde_json::json!({"type": "error", "message": "No active session"});
+                                            if ws_tx.send(Message::Text(err.to_string())).await.is_err() {
+                                                return;
+                                            }
+                                            continue;
+                                        }
                                         let max_width = max_width.unwrap_or(0);
                                         let format = format.clone().unwrap_or_default();
                                         let b = bridge.clone();
@@ -580,6 +602,16 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                             "type": "screensize",
                                             "sizes": sizes.into_iter().map(|(d, (w, h))| (d, w, h)).collect::<Vec<_>>(),
                                         });
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::ReleaseAll => {
+                                        let resp = if bridge.is_connected() && bridge.send_command(cmd) {
+                                            serde_json::json!({"type": "ok"})
+                                        } else {
+                                            serde_json::json!({"type": "error", "message": "No active session"})
+                                        };
                                         if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
                                             return;
                                         }

@@ -99,7 +99,7 @@ fn main() {
         });
 
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
-        let handler = HeadlessSession::new(id, &password, sender, bridge);
+        let handler = HeadlessSession::new(id, &password, sender, bridge.clone());
 
         match Client::start(id, &key, &token, ConnType::DEFAULT_CONN, handler.clone()).await {
             Err(err) => {
@@ -157,8 +157,8 @@ fn main() {
                                                         handler.handle_peer_info(pi);
                                                         log::info!("[headless] Authenticated! {}x{}", w, h);
                                                         authenticated = true;
-                                                        // Set up screenshot path for frame decoding
-                                                        last_screenshot_path = "/tmp/headless_screenshot.png".to_string();
+                                                        // Set up screenshot path for frame decoding (per-process)
+                                                        last_screenshot_path = ws_bridge::frame_png_path();
                                                         // Request video refresh to start receiving frames
                                                         let refresh_msg = client::LoginConfigHandler::refresh();
                                                         allow_err!(stream.send(&refresh_msg).await);
@@ -193,6 +193,7 @@ fn main() {
                                                     // Capture VP9 frames (server sends VP9)
                                                     let vp9s = vf.vp9s();
                                                     if !vp9s.frames.is_empty() {
+                                                    bridge.note_frame_batch(screen_w, screen_h);
                                                         for frame in vp9s.frames.iter() {
                                                             let is_key = frame.key;
                                                             if is_key {
@@ -205,8 +206,10 @@ fn main() {
                                                             }
                                                         }
                                                         if !vp8_buffer.is_empty() && !last_screenshot_path.is_empty() {
-                                                            if let Err(e) = decode_latest_frame(&vp8_buffer, screen_w, screen_h, &last_screenshot_path) {
-                                                                log::warn!("[headless] Frame decode failed: {}", e);
+                                                            match decode_latest_frame(&vp8_buffer, screen_w, screen_h, &last_screenshot_path) {
+                                                            Ok(true) => bridge.note_frame_decoded(),
+                                                            Ok(false) => {}
+                                                            Err(e) => log::warn!("[headless] Frame decode failed: {}", e),
                                                             }
                                                         }
                                                     }
@@ -283,15 +286,20 @@ fn main() {
     common::global_clean();
 }
 
-/// Decode VP8 frames to PNG using ffmpeg
-fn decode_latest_frame(frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str) -> ResultType<()> {
+/// Decode VP8 frames to PNG using ffmpeg.
+/// Returns true if a new image was written to `out_path`, false if ffmpeg
+/// produced no frame yet (normal between keyframes).
+fn decode_latest_frame(frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str) -> ResultType<bool> {
     if frames.is_empty() || w == 0 || h == 0 {
-        return Ok(());
+        return Ok(false);
     }
-    let ivf_path = "/tmp/headless_latest.ivf";
-    write_ivf(ivf_path, frames, w, h)?;
+    let ivf_path = ws_bridge::frame_ivf_path();
+    write_ivf(&ivf_path, frames, w, h)?;
+    // Write to a temp file and rename, so a concurrent screenshot request
+    // never reads a half-written image.
+    let tmp_path = format!("{}.tmp.{}", out_path, std::process::id());
     let output = std::process::Command::new("ffmpeg")
-        .args(["-y", "-i", ivf_path, "-vframes", "1", "-update", "1", out_path])
+        .args(["-y", "-i", &ivf_path, "-vframes", "1", "-update", "1", &tmp_path])
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -299,8 +307,11 @@ fn decode_latest_frame(frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str
         if !stderr.contains("no frame") && !stderr.contains("nothing to write") {
             log::warn!("[headless] ffmpeg: {}", stderr.lines().last().unwrap_or(""));
         }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Ok(false);
     }
-    Ok(())
+    std::fs::rename(&tmp_path, out_path)?;
+    Ok(true)
 }
 
 async fn handle_command(

@@ -118,9 +118,44 @@ pub enum WsCommand {
     #[serde(rename = "screensize")]
     ScreenSize,
     /// Take screenshot.
+    /// Optional fields: `max_width` (downscale keeping aspect ratio, 0/absent =
+    /// original size), `format` ("jpeg", default, or "png").
     #[serde(rename = "screenshot")]
-    Screenshot,
+    Screenshot { max_width: Option<u32>, format: Option<String> },
 }
+
+/// Layout of the per-process frame files. The pid is part of the name so that
+/// two headless-client processes on one host cannot overwrite each other's
+/// files.
+fn frame_paths() -> (String, String) {
+    let pid = std::process::id();
+    (
+        format!("/tmp/headless-{}.ivf", pid),
+        format!("/tmp/headless-{}.png", pid),
+    )
+}
+
+/// Path of the IVF file holding the most recent VP9 frames (write side).
+pub fn frame_ivf_path() -> String {
+    frame_paths().0
+}
+
+/// Path of the PNG decoded from the most recent frame batch.
+pub fn frame_png_path() -> String {
+    frame_paths().1
+}
+
+/// State of the latest decoded video frame.
+#[derive(Default)]
+struct FrameState {
+    /// When the most recent video frame batch was received.
+    batch_at: Option<std::time::Instant>,
+    /// Set once a frame has been decoded successfully at least once.
+    decoded: bool,
+    w: i32,
+    h: i32,
+}
+
 
 /// Shared state for the WS bridge.
 #[derive(Clone)]
@@ -129,6 +164,7 @@ pub struct WsBridge {
     screen_sizes: Arc<RwLock<HashMap<usize, (i32, i32)>>>,
     peer_platform: Arc<RwLock<Platform>>,
     peer_info: Arc<RwLock<serde_json::Value>>,
+    frame: Arc<Mutex<FrameState>>,
 }
 
 impl WsBridge {
@@ -138,6 +174,7 @@ impl WsBridge {
             screen_sizes: Arc::new(RwLock::new(HashMap::new())),
             peer_platform: Arc::new(RwLock::new(Platform::Unknown)),
             peer_info: Arc::new(RwLock::new(serde_json::json!({}))),
+            frame: Arc::new(Mutex::new(FrameState::default())),
         }
     }
 
@@ -175,6 +212,94 @@ impl WsBridge {
 
     pub fn get_peer_info(&self) -> serde_json::Value {
         self.peer_info.read().unwrap().clone()
+    }
+
+    /// Record that a video frame batch (w x h) was just received.
+    pub fn note_frame_batch(&self, w: i32, h: i32) {
+        let mut frame = self.frame.lock().unwrap();
+        frame.batch_at = Some(std::time::Instant::now());
+        if w > 0 && h > 0 {
+            frame.w = w;
+            frame.h = h;
+        }
+    }
+
+    /// Record that the latest frame batch was decoded to `frame_png_path()`.
+    pub fn note_frame_decoded(&self) {
+        self.frame.lock().unwrap().decoded = true;
+    }
+
+    /// Milliseconds since the most recent video frame batch, or None if no
+    /// batch was ever received.
+    pub fn last_frame_age_ms(&self) -> Option<u64> {
+        self.frame
+            .lock()
+            .unwrap()
+            .batch_at
+            .map(|t| t.elapsed().as_millis() as u64)
+    }
+
+    /// Build the reply to a `screenshot` request by encoding the latest
+    /// decoded frame with ffmpeg. Blocking (runs ffmpeg); call from a blocking
+    /// task.
+    pub fn screenshot_reply(&self, max_width: u32, format: &str) -> Result<serde_json::Value, String> {
+        use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
+        let format = if format.eq_ignore_ascii_case("png") { "png" } else { "jpeg" };
+        let (w, h) = {
+            let frame = self.frame.lock().unwrap();
+            if !frame.decoded {
+                return Err("No frame yet".to_owned());
+            }
+            (frame.w, frame.h)
+        };
+        let (out_w, out_h) = if max_width > 0 && w > max_width as i32 {
+            let out_w = max_width as i32;
+            let out_h = ((h as f64) * (out_w as f64) / (w as f64)).round().max(1.0) as i32;
+            (out_w, out_h)
+        } else {
+            (w, h)
+        };
+        let src = frame_png_path();
+        let data: Vec<u8> = if format == "png" && (out_w, out_h) == (w, h) {
+            std::fs::read(&src).map_err(|e| format!("Reading frame failed: {}", e))?
+        } else {
+            static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let req_id = REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = format!("/tmp/headless-{}-req-{}.{}", std::process::id(), req_id, format);
+            let mut args: Vec<String> = vec!["-y".into(), "-i".into(), src];
+            if (out_w, out_h) != (w, h) {
+                args.push("-vf".into());
+                args.push(format!("scale={}:{}", out_w, out_h));
+            }
+            args.push("-q:v".into());
+            args.push("3".into());
+            args.push("-f".into());
+            args.push("image2".into());
+            args.push("-update".into());
+            args.push("1".into());
+            args.push(tmp.clone());
+            let output = std::process::Command::new("ffmpeg").args(args).output();
+            let result = match output {
+                Ok(o) if o.status.success() => std::fs::read(&tmp)
+                    .map_err(|e| format!("Reading encoded frame failed: {}", e)),
+                Ok(o) => Err(format!(
+                    "Frame encode failed: {}",
+                    String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")
+                )),
+                Err(e) => Err(format!("Frame encode failed to start: {}", e)),
+            };
+            let _ = std::fs::remove_file(&tmp);
+            result?
+        };
+        let age_ms = self.last_frame_age_ms().unwrap_or(0);
+        Ok(serde_json::json!({
+            "type": "screenshot",
+            "format": format,
+            "width": out_w,
+            "height": out_h,
+            "age_ms": age_ms,
+            "data": STANDARD.encode(data),
+        }))
     }
 
     /// Parse a modifier name to ControlKey enum value.
@@ -300,6 +425,23 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                         match serde_json::from_str::<WsCommand>(&text) {
                             Ok(cmd) => {
                                 match &cmd {
+                                    WsCommand::Screenshot { max_width, format } => {
+                                        let max_width = max_width.unwrap_or(0);
+                                        let format = format.clone().unwrap_or_default();
+                                        let b = bridge.clone();
+                                        // ffmpeg runs outside the async event loop
+                                        let res = tokio::task::spawn_blocking(move || {
+                                            b.screenshot_reply(max_width, &format)
+                                        })
+                                        .await;
+                                        let resp = match res {
+                                            Ok(Ok(v)) => v,
+                                            Ok(Err(msg)) | Err(msg) => serde_json::json!({"type": "error", "message": msg}),
+                                        };
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
                                     WsCommand::PeerInfo => {
                                         let info = bridge.get_peer_info();
                                         let platform = bridge.get_peer_platform();

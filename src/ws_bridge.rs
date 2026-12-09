@@ -187,6 +187,52 @@ impl std::fmt::Display for ConnState {
     }
 }
 
+/// What a login error received from the peer means for the session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoginErrorClass {
+    /// The peer is showing its accept prompt; the remote user has not answered yet.
+    AcceptWait,
+    /// The login was refused (wrong password, or an unrelated error). The session loop
+    /// keeps running exactly as before, but this is not an accept wait.
+    Rejected,
+}
+
+/// Peer error text that always means "waiting for the remote user", whatever the password.
+const ACCEPT_WAIT_ERROR_MARKERS: [&str; 3] = ["NO_PASSWORD_ACCESS", "No Password Access", "wait-remote-accept"];
+
+/// Classify a login error from the peer.
+///
+/// `password_supplied` is whether a non-empty password was configured for this session.
+/// Live finding 2026-12-10 (peer 1.5.5-class, accept prompt): with no password the empty-password
+/// login attempt is answered with `Wrong Password` while the remote accept prompt is showing,
+/// and `PeerInfo` follows once the user clicks accept. The same text with a non-empty password
+/// is a real rejection.
+pub fn classify_login_error(password_supplied: bool, login_error: &str) -> LoginErrorClass {
+    let err = login_error.trim();
+    if ACCEPT_WAIT_ERROR_MARKERS.iter().any(|m| err.contains(m)) {
+        return LoginErrorClass::AcceptWait;
+    }
+    if !password_supplied && err == "Wrong Password" {
+        return LoginErrorClass::AcceptWait;
+    }
+    LoginErrorClass::Rejected
+}
+
+/// The state to report after a login error was received.
+///
+/// `session_alive` is whether the session loop is still running (the stream has not
+/// timed out, errored or closed). Once it is not, the state is `disconnected` and the
+/// caller supplies the `disconnect_reason`.
+pub fn login_attempt_state(password_supplied: bool, login_error: &str, session_alive: bool) -> ConnState {
+    if !session_alive {
+        return ConnState::Disconnected;
+    }
+    match classify_login_error(password_supplied, login_error) {
+        LoginErrorClass::AcceptWait => ConnState::AwaitingAccept,
+        LoginErrorClass::Rejected => ConnState::Connecting,
+    }
+}
+
 /// Status of the session as tracked by the bridge.
 #[derive(Default)]
 struct SessionStatus {
@@ -652,5 +698,83 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod login_state_tests {
+    use super::*;
+
+    const WRONG_PASSWORD: &str = "Wrong Password";
+
+    /// Consent mode: no password, the empty-password attempt is answered with
+    /// "Wrong Password" while the remote accept prompt is showing (live 2026-12-10).
+    #[test]
+    fn consent_wait_reports_awaiting_accept() {
+        assert_eq!(classify_login_error(false, WRONG_PASSWORD), LoginErrorClass::AcceptWait);
+        assert_eq!(classify_login_error(false, "No Password Access"), LoginErrorClass::AcceptWait);
+        assert_eq!(classify_login_error(false, "NO_PASSWORD_ACCESS"), LoginErrorClass::AcceptWait);
+        assert_eq!(classify_login_error(false, "wait-remote-accept"), LoginErrorClass::AcceptWait);
+        assert_eq!(
+            login_attempt_state(false, WRONG_PASSWORD, true),
+            ConnState::AwaitingAccept
+        );
+        // ...and it stays so whatever password was configured for the marker texts
+        assert_eq!(
+            login_attempt_state(true, "No Password Access", true),
+            ConnState::AwaitingAccept
+        );
+    }
+
+    /// Password mode: a non-empty password that is rejected is a real rejection.
+    #[test]
+    fn wrong_password_is_not_awaiting_accept() {
+        assert_eq!(classify_login_error(true, WRONG_PASSWORD), LoginErrorClass::Rejected);
+        assert_eq!(classify_login_error(true, "Wrong 2FA Code"), LoginErrorClass::Rejected);
+        assert_eq!(classify_login_error(false, "Offline"), LoginErrorClass::Rejected);
+        let state = login_attempt_state(true, WRONG_PASSWORD, true);
+        assert_ne!(state, ConnState::AwaitingAccept);
+        assert_eq!(state, ConnState::Connecting);
+    }
+
+    /// Authenticated: the session reports `connected` and the login error is cleared.
+    #[test]
+    fn connected_reports_connected() {
+        let bridge = WsBridge::new();
+        bridge.set_login_error(Some(WRONG_PASSWORD.to_owned()));
+        bridge.set_state(ConnState::AwaitingAccept);
+        // what `HeadlessSession::handle_peer_info` does
+        bridge.set_login_error(None);
+        bridge.set_state(ConnState::Connected);
+        assert_eq!(bridge.get_state(), ConnState::Connected);
+        let reply = bridge.status_reply();
+        assert_eq!(reply["state"], "connected");
+        assert!(reply["login_error"].is_null());
+        assert!(reply.get("disconnect_reason").is_none());
+    }
+
+    /// Accept wait that ends (timeout or peer went away): `disconnected` with a reason.
+    #[test]
+    fn ended_session_reports_disconnected_with_reason() {
+        assert_eq!(login_attempt_state(false, WRONG_PASSWORD, false), ConnState::Disconnected);
+        assert_eq!(login_attempt_state(true, WRONG_PASSWORD, false), ConnState::Disconnected);
+        let bridge = WsBridge::new();
+        bridge.set_login_error(Some(WRONG_PASSWORD.to_owned()));
+        bridge.set_state(ConnState::AwaitingAccept);
+        bridge.set_disconnected("Timeout waiting for the remote user to accept");
+        let reply = bridge.status_reply();
+        assert_eq!(reply["state"], "disconnected");
+        assert_eq!(reply["disconnect_reason"], "Timeout waiting for the remote user to accept");
+        assert_eq!(reply["login_error"], WRONG_PASSWORD);
+        // a later disconnect does not overwrite the first reason
+        bridge.set_disconnected("later");
+        assert_eq!(bridge.status_reply()["disconnect_reason"], "Timeout waiting for the remote user to accept");
+    }
+
+    #[test]
+    fn fresh_session_reports_connecting() {
+        let bridge = WsBridge::new();
+        assert_eq!(bridge.status_reply()["state"], "connecting");
+        assert_eq!(bridge.status_reply()["login_error"], serde_json::Value::Null);
     }
 }

@@ -150,17 +150,20 @@ fn main() {
                                             Some(message::Union::LoginResponse(lr)) => {
                                                 match lr.union {
                                                     Some(login_response::Union::Error(err)) => {
-                                                        if err.contains("NO_PASSWORD_ACCESS") || err.contains("wait-remote-accept") {
+                                                        log::error!("[headless] Login error: {}", err);
+                                                        let keep_going = handler.handle_login_error(&err);
+                                                        if !keep_going {
+                                                            disconnect_reason = format!("Login error: {}", err);
+                                                            break;
+                                                        }
+                                                        // The session loop is still running here, so the state
+                                                        // follows from the error text and the password mode.
+                                                        if ws_bridge::login_attempt_state(!password.is_empty(), &err, true)
+                                                            == ws_bridge::ConnState::AwaitingAccept
+                                                        {
                                                             log::info!("[headless] Waiting for remote user to accept connection...");
                                                             waiting_for_accept = true;
                                                             bridge.set_state(ws_bridge::ConnState::AwaitingAccept);
-                                                            handler.handle_login_error(&err);
-                                                        } else {
-                                                            log::error!("[headless] Login error: {}", err);
-                                                            if !handler.handle_login_error(&err) {
-                                                                disconnect_reason = format!("Login error: {}", err);
-                                                                break;
-                                                            }
                                                         }
                                                     }
                                                     Some(login_response::Union::PeerInfo(pi)) => {
@@ -243,12 +246,20 @@ fn main() {
                                 }
                                 Ok(Some(Err(err))) => {
                                     log::error!("[headless] Stream error: {}", err);
-                                    disconnect_reason = format!("Stream error: {}", err);
+                                    disconnect_reason = if waiting_for_accept && !authenticated {
+                                        format!("Remote peer closed the connection before accepting: {}", err)
+                                    } else {
+                                        format!("Stream error: {}", err)
+                                    };
                                     break;
                                 }
                                 Ok(None) => {
                                     log::info!("[headless] Stream closed");
-                                    disconnect_reason = "Stream closed".to_string();
+                                    disconnect_reason = if waiting_for_accept && !authenticated {
+                                        "Remote peer closed the connection before accepting".to_string()
+                                    } else {
+                                        "Stream closed".to_string()
+                                    };
                                     break;
                                 }
                             }

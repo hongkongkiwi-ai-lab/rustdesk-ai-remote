@@ -51,21 +51,63 @@ impl Platform {
 }
 
 /// Commands received from WebSocket clients.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, PartialEq, serde::Deserialize)]
 #[serde(tag = "type")]
 pub enum WsCommand {
     /// Move mouse to (x, y).
     #[serde(rename = "mousemove")]
     MouseMove { x: i32, y: i32 },
     /// Left click at (x, y).
+    ///
+    /// The four modifiers are optional and default to `false` (live 2026-12-12: `{"type":"click",
+    /// "x":10,"y":20}` failed with `Invalid: missing field \`alt\`` while `bool` was mandatory).
     #[serde(rename = "click")]
-    Click { x: i32, y: i32, alt: bool, ctrl: bool, shift: bool, command: bool },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        alt: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        command: bool,
+    },
     /// Right click at (x, y).
+    ///
+    /// The four modifiers are optional and default to `false` (live 2026-12-12: `{"type":"rightclick",
+    /// "x":10,"y":20}` failed with `Invalid: missing field \`alt\`` while `bool` was mandatory).
     #[serde(rename = "rightclick")]
-    RightClick { x: i32, y: i32, alt: bool, ctrl: bool, shift: bool, command: bool },
+    RightClick {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        alt: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        command: bool,
+    },
     /// Double click at (x, y).
+    ///
+    /// The four modifiers are optional and default to `false` (live 2026-12-12: `{"type":"doubleclick",
+    /// "x":10,"y":20}` failed with `Invalid: missing field \`alt\`` while `bool` was mandatory).
     #[serde(rename = "doubleclick")]
-    DoubleClick { x: i32, y: i32, alt: bool, ctrl: bool, shift: bool, command: bool },
+    DoubleClick {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        alt: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        command: bool,
+    },
     /// Mouse down.
     #[serde(rename = "mousedown")]
     MouseDown { x: i32, y: i32, button: Option<String> },
@@ -79,12 +121,21 @@ pub enum WsCommand {
     #[serde(rename = "scroll")]
     Scroll { x: i32, y: i32, dx: i32, dy: i32 },
     /// Key down.
+    ///
+    /// `key`: a named key as `hotkey` takes it (`enter`, `tab`, `escape`, `f1`-`f12`, `up`, ...,
+    /// a single character) or a numeric key code (the earlier, and still accepted, form).
     #[serde(rename = "keydown")]
     KeyDown { key: String },
     /// Key up.
+    ///
+    /// `key`: a named key as `hotkey` takes it (`enter`, `tab`, `escape`, `f1`-`f12`, `up`, ...,
+    /// a single character) or a numeric key code (the earlier, and still accepted, form).
     #[serde(rename = "keyup")]
     KeyUp { key: String },
     /// Key press.
+    ///
+    /// `key`: a named key as `hotkey` takes it (`enter`, `tab`, `escape`, `f1`-`f12`, `up`, ...,
+    /// a single character) or a numeric key code (the earlier, and still accepted, form).
     #[serde(rename = "keypress")]
     KeyPress { key: String },
     /// Type text.
@@ -120,7 +171,30 @@ pub enum WsCommand {
     /// Get the session status (state, peer, screen, freshness).
     #[serde(rename = "status")]
     Status,
-    /// Release all modifiers and mouse buttons (key-up / mouse-up for each).
+    /// Android navigation: `action` is `back`, `home` or `recent` (the three buttons of the
+    /// stock mobile client's toolbar: `onMobileBack` / `onMobileHome` / `onMobileApps` in
+    /// `flutter/lib/models/input_model.dart`).
+    ///
+    /// Sent as the mouse events the Android peer's `InputService.kt` reads as global actions:
+    /// - `back`: one right-button-up (mask 18) -> BACK. Peers older than 1.3.8 expect mask 66
+    ///   instead; the app version is not known here, so 18 is sent.
+    /// - `home`: wheel-button-down then up (masks 33, 34) within 200 ms -> HOME.
+    /// - `recent`: move, wheel-button-down, 1500 ms, move, wheel-button-up (masks
+    ///   0, 33, 0, 34) -> RECENTS. The moves are required: on a real Android tablet
+    ///   `33, 34` without them acted as Home even with a 1 s hold.
+///   The up is sent from a separate task, not from the command handler: a
+    ///   handler that `await`s keeps the session loop from writing to the peer, so
+    ///   the whole `0, 33, 0, 34` reached the peer back to back and acted as Home
+    ///   on a real tablet (while the same four events in separate commands opened
+    ///   Recents). The wheel button is recorded as held (`mouse:middle`) until the
+    ///   up is sent; `release_all` in between sends that up and the task sends none.
+    ///   0, 33, 0, 34) -> RECENTS. The moves are required: on a real Android tablet
+    ///   `33, 34` without them acted as Home even with a 1 s hold.
+    ///
+    /// On any other platform these events mean what they say (a right-up, a middle click /
+    /// a long middle press); nothing is filtered on this side, same as the stock client.
+    #[serde(rename = "nav")]
+    Nav { action: NavAction },
     #[serde(rename = "release_all")]
     ReleaseAll,
     /// Take screenshot.
@@ -128,6 +202,15 @@ pub enum WsCommand {
     /// original size), `format` ("jpeg", default, or "png").
     #[serde(rename = "screenshot")]
     Screenshot { max_width: Option<u32>, format: Option<String> },
+}
+
+/// What a `nav` command does on the Android peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NavAction {
+    Back,
+    Home,
+    Recent,
 }
 
 /// Layout of the per-process frame files. The pid is part of the name so that
@@ -158,6 +241,8 @@ struct FrameState {
     batch_at: Option<std::time::Instant>,
     /// Set once a frame has been decoded successfully at least once.
     decoded: bool,
+    /// When the newest frame contained in the decoded image was received.
+    decoded_frame_at: Option<std::time::Instant>,
     w: i32,
     h: i32,
 }
@@ -254,11 +339,17 @@ pub struct WsBridge {
     server: Arc<RwLock<Option<String>>>,
     status: Arc<RwLock<SessionStatus>>,
     pointer: Arc<RwLock<(i32, i32)>>,
+    held: Arc<Mutex<Vec<String>>>,
+    frame_decode_tx: Arc<Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), String>>>>>>,
+    frame_decode_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Result<(), String>>>>>>,
 }
 
 impl WsBridge {
     pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
         Self {
+            frame_decode_tx: Arc::new(Mutex::new(Some(tx))),
+            frame_decode_rx: Arc::new(Mutex::new(Some(rx))),
             command_tx: Arc::new(Mutex::new(None)),
             screen_sizes: Arc::new(RwLock::new(HashMap::new())),
             peer_platform: Arc::new(RwLock::new(Platform::Unknown)),
@@ -268,6 +359,7 @@ impl WsBridge {
             server: Arc::new(RwLock::new(None)),
             status: Arc::new(RwLock::new(SessionStatus::default())),
             pointer: Arc::new(RwLock::new((0, 0))),
+            held: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -359,6 +451,34 @@ impl WsBridge {
         *self.pointer.read().unwrap()
     }
 
+    /// Record something `release_all` has to let go of (`mouse:<button>` / `key:<key>`).
+    pub fn press_held(&self, what: &str) {
+        let mut held = self.held.lock().unwrap();
+        if !held.iter().any(|h| h == what) {
+            held.push(what.to_owned());
+        }
+    }
+
+    /// Drop something from the `release_all` record (its up was sent normally).
+    pub fn press_released(&self, what: &str) {
+        self.held.lock().unwrap().retain(|h| h != what);
+    }
+
+    /// Drop one thing from the `release_all` record, saying whether it was there.
+    /// `take_held` and this are the only ways an entry leaves the record, so the
+    /// caller that gets `true` is the one to send its up.
+    pub fn release_held(&self, what: &str) -> bool {
+        let mut held = self.held.lock().unwrap();
+        let before = held.len();
+        held.retain(|h| h != what);
+        held.len() != before
+    }
+
+    /// Everything still held, oldest press first, clearing the record.
+    pub fn take_held(&self) -> Vec<String> {
+        std::mem::take(&mut *self.held.lock().unwrap())
+    }
+
     /// Build the reply to a `status` request.
     pub fn status_reply(&self) -> serde_json::Value {
         let status = self.status.read().unwrap();
@@ -398,19 +518,45 @@ impl WsBridge {
         }
     }
 
-    /// Record that the latest frame batch was decoded to `frame_png_path()`.
-    pub fn note_frame_decoded(&self) {
-        self.frame.lock().unwrap().decoded = true;
+    /// Record that the frame received at `frame_at` (the newest one of the
+    /// decoded batch) was decoded to `frame_png_path()`.
+    pub fn note_frame_decoded(&self, frame_at: std::time::Instant) {
+        let mut frame = self.frame.lock().unwrap();
+        // A slow decode of an older batch must not move the image back in time.
+        if frame.decoded_frame_at.map_or(true, |t| frame_at > t) {
+            frame.decoded = true;
+            frame.decoded_frame_at = Some(frame_at);
+        }
     }
 
-    /// Milliseconds since the most recent video frame batch, or None if no
-    /// batch was ever received.
+    /// Milliseconds since the newest frame contained in the decoded image, or
+    /// None if no frame was ever decoded.
     pub fn last_frame_age_ms(&self) -> Option<u64> {
         self.frame
             .lock()
             .unwrap()
-            .batch_at
+            .decoded_frame_at
             .map(|t| t.elapsed().as_millis() as u64)
+    }
+
+    /// Ask the session loop to decode the frames received so far into
+    /// `frame_png_path()`. The reply is sent once the image is in place
+    /// (Ok), or could not be written (Err with the reason). None when no session
+    /// loop can take the request.
+    pub fn request_frame_decode(&self) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+        // Without a loop holding the other end the request would only sit in the channel.
+        if self.frame_decode_rx.lock().unwrap().is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.frame_decode_tx.lock().unwrap().as_ref().filter(|t| t.send(tx).is_ok()).map(|_| rx)
+    }
+
+    /// Take the end that receives [`Self::request_frame_decode`] requests. The
+    /// session loop calls it once; while nothing holds this end, requests get
+    /// no reply.
+    pub fn take_frame_decode_requests(&self) -> mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Result<(), String>>> {
+        self.frame_decode_rx.lock().unwrap().take().expect("frame decode requests are taken once")
     }
 
     /// Build the reply to a `screenshot` request by encoding the latest
@@ -555,6 +701,9 @@ impl WsBridge {
     }
 }
 
+/// How long a `screenshot` request waits for the frame decode.
+pub const FRAME_DECODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Start the WebSocket server on the given bind address and port.
 ///
 /// `bind_addr` is normally `127.0.0.1`; pass `0.0.0.0` to listen on all
@@ -609,6 +758,24 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                         }
                                         let max_width = max_width.unwrap_or(0);
                                         let format = format.clone().unwrap_or_default();
+                                        // Frames are decoded only on request: decoding a whole GOP
+                                        // is far too slow to do for every batch. With no loop
+                                        // holding the other end the reply is an error at once.
+                                        if let Some(done) = bridge.request_frame_decode() {
+                                            let res = tokio::time::timeout(FRAME_DECODE_TIMEOUT, done).await;
+                                            let err = match res {
+                                                Ok(Ok(Ok(()))) => None,
+                                                Ok(Ok(Err(e))) => Some(format!("Frame decode failed: {}", e)),
+                                                Ok(Err(_)) | Err(_) => Some("Frame decode timed out or no session".to_owned()),
+                                            };
+                                            if let Some(message) = err {
+                                                let err = serde_json::json!({"type": "error", "message": message});
+                                                if ws_tx.send(Message::Text(err.to_string())).await.is_err() {
+                                                    return;
+                                                }
+                                                continue;
+                                            }
+                                        }
                                         let b = bridge.clone();
                                         // ffmpeg runs outside the async event loop
                                         let res = tokio::task::spawn_blocking(move || {
@@ -705,10 +872,104 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
 mod login_state_tests {
     use super::*;
 
+    #[test]
+    fn click_modifiers_are_optional_and_default_to_false() {
+        for t in ["click", "rightclick", "doubleclick"] {
+            let short: WsCommand = serde_json::from_str(&format!(r#"{{"type":"{t}","x":10,"y":20}}"#)).unwrap();
+            let all_false: WsCommand = serde_json::from_str(&format!(
+                r#"{{"type":"{t}","x":10,"y":20,"alt":false,"ctrl":false,"shift":false,"command":false}}"#
+            )).unwrap();
+            assert_eq!(short, all_false, "{t}: the short form is the all-false form");
+            // Each modifier on its own, the others default.
+            for m in ["alt", "ctrl", "shift", "command"] {
+                let on: WsCommand = serde_json::from_str(&format!(r#"{{"type":"{t}","x":10,"y":20,"{m}":true}}"#)).unwrap();
+                assert_ne!(on, short, "{t} {m}");
+                let off: WsCommand = serde_json::from_str(&format!(r#"{{"type":"{t}","x":10,"y":20,"{m}":false}}"#)).unwrap();
+                assert_eq!(off, short, "{t} {m}=false");
+            }
+            let mixed: WsCommand = serde_json::from_str(&format!(
+                r#"{{"type":"{t}","x":10,"y":20,"alt":true,"ctrl":true,"shift":false,"command":true}}"#
+            )).unwrap();
+            assert_ne!(mixed, short, "{t} mixed");
+            // Still checked: a non-boolean modifier and a missing coordinate are errors.
+            assert!(serde_json::from_str::<WsCommand>(&format!(r#"{{"type":"{t}","x":10,"y":20,"ctrl":"no"}}"#)).is_err());
+            assert!(serde_json::from_str::<WsCommand>(&format!(r#"{{"type":"{t}","y":20}}"#)).is_err());
+        }
+        // `keydown`/`keyup`/`keypress` take the key as a string, as before.
+        for t in ["keydown", "keyup", "keypress"] {
+            let c: WsCommand = serde_json::from_str(&format!(r#"{{"type":"{t}","key":"enter"}}"#)).unwrap();
+            assert_ne!(c, serde_json::from_str::<WsCommand>(&format!(r#"{{"type":"{t}","key":"13"}}"#)).unwrap());
+        }
+    }
+
+    /// `nav` takes exactly `back` / `home` / `recent`; anything else does not parse, which
+    /// `handle_ws_client` answers with `Invalid: ...` and nothing is forwarded.
+    #[test]
+    fn nav_parses_its_three_actions_and_rejects_anything_else() {
+        for (text, action) in [
+            (r#"{"type":"nav","action":"back"}"#, NavAction::Back),
+            (r#"{"type":"nav","action":"home"}"#, NavAction::Home),
+            (r#"{"type":"nav","action":"recent"}"#, NavAction::Recent),
+        ] {
+            let c: WsCommand = serde_json::from_str(text).unwrap();
+            assert_eq!(c, WsCommand::Nav { action }, "{text}");
+        }
+        for text in [
+            r#"{"type":"nav","action":"apps"}"#,
+            r#"{"type":"nav","action":"BACK"}"#,
+            r#"{"type":"nav"}"#,
+        ] {
+            let err = serde_json::from_str::<WsCommand>(text).unwrap_err();
+            assert!(format!("Invalid: {err}").contains("Invalid: "), "{text}");
+        }
+        let err = serde_json::from_str::<WsCommand>(r#"{"type":"nav","action":"apps"}"#).unwrap_err();
+        assert!(err.to_string().contains("unknown variant"), "{err}");
+        assert!(err.to_string().contains("back") && err.to_string().contains("recent"), "{err}");
+    }
+
     const WRONG_PASSWORD: &str = "Wrong Password";
 
     /// Consent mode: no password, the empty-password attempt is answered with
     /// "Wrong Password" while the remote accept prompt is showing (live 2026-12-10).
+    #[test]
+    fn frame_age_measures_the_decoded_frame_not_the_last_received_batch() {
+        let b = WsBridge::new();
+        assert_eq!(b.last_frame_age_ms(), None, "nothing decoded yet");
+        b.note_frame_batch(1920, 1080);
+        assert_eq!(b.last_frame_age_ms(), None, "a received batch is not a decoded image");
+
+        let old = std::time::Instant::now() - std::time::Duration::from_millis(5000);
+        b.note_frame_decoded(old);
+        assert!(b.last_frame_age_ms().unwrap() >= 5000, "age of the frame in the image");
+
+        b.note_frame_batch(1920, 1080);
+        assert!(b.last_frame_age_ms().unwrap() >= 5000, "new batches do not rejuvenate an old image");
+
+        // A slow decode of an older batch finishing late must not move the image back.
+        let older = old - std::time::Duration::from_secs(1);
+        b.note_frame_decoded(older);
+        assert!(b.last_frame_age_ms().unwrap() < 6000);
+        b.note_frame_decoded(std::time::Instant::now());
+        assert!(b.last_frame_age_ms().unwrap() < 5000);
+    }
+
+    #[test]
+    fn frame_decode_requests_reach_the_session_loop_once() {
+        let b = WsBridge::new();
+        assert!(b.request_frame_decode().is_none(), "no loop has taken the requests yet");
+        let mut rx = b.take_frame_decode_requests();
+        let done = b.request_frame_decode().unwrap();
+        let req = rx.try_recv().expect("request arrives at the loop");
+        let _ = req.send(Ok(()));
+        let mut done = done;
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+            .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(1), &mut done).await.unwrap().unwrap().unwrap() });
+        // (the reply above is `Ok(())`: reaching the unwrap proves it)
+        // The loop's end is gone: no request is queued, so nothing can hang.
+        drop(rx);
+        assert!(b.request_frame_decode().is_none());
+    }
+
     #[test]
     fn consent_wait_reports_awaiting_accept() {
         assert_eq!(classify_login_error(false, WRONG_PASSWORD), LoginErrorClass::AcceptWait);

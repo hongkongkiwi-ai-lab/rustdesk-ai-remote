@@ -1,0 +1,19 @@
+//! `rd-mcp` library
+//! and the MCP stdio mode (`--mcp`) that exposes the same manager as tools.
+//! The binary entry point is `src/main.rs`; `src/bin/mock_headless_client.rs` is a test double.
+
+pub mod cli;
+pub mod client;
+pub mod config;
+pub mod devices;
+pub mod devices_tui;
+pub mod error;
+pub mod http;
+pub mod lease;
+pub mod mcp;
+pub mod manager;
+pub mod session;
+pub mod timeutil;
+
+/// Use in tests and by `main`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

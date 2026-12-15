@@ -1,0 +1,53 @@
+[package]
+name = "rd-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP server for RustDesk remote desktop (stdio MCP, optional HTTP; works with a headless RustDesk 1.5.5 client)"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+axum = "0.8"
+rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "base64", "transport-io"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.26"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+chacha20poly1305 = "0.10"
+rand = { version = "0.8", default-features = false, features = ["getrandom"] }
+zeroize = "1"
+ratatui = "0.30"
+crossterm = "0.29"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+name = "rd_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rd-mcp"
+path = "src/main.rs"
+
+# Terminal UI and non-interactive commands over the device store.
+[[bin]]
+name = "rd-mcp-devices"
+path = "src/bin/rd-mcp-devices.rs"
+
+# Test double for the headless client. Not part of the product surface.
+[[bin]]
+name = "mock_headless_client"
+path = "src/bin/mock_headless_client.rs"
+
+[profile.release]
+strip = true
+
+# Own workspace: keeps the gateway out of the RustDesk root workspace.
+[workspace]

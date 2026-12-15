@@ -61,3 +61,9 @@ flutter/web/
 # Local git worktrees
 .worktrees/
 flutter/*.sh
+gateway/target/
+
+# rd-mcp gateway device store (encrypted passwords): the database, its journals, and the master key
+devices.db
+devices.db-*
+devices.key

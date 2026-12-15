@@ -1,0 +1,658 @@
+//! Configuration: command-line flags, an optional TOML file, the environment token, and the client
+//! command template. Precedence: CLI flag > config file > built-in default.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+use serde::Deserialize;
+
+/// Name of the client binary that sits next to `rd-mcp` in a release install.
+pub const DEFAULT_CLIENT_NAME: &str = "headless-client";
+
+/// Arguments of the default client command (the program comes first, see [`default_client_command_in`]).
+pub const DEFAULT_CLIENT_ARGS: &str =
+    "--id {target_id} [-s {server}] [-k {key}] --ws-port {ws_port} --ws-bind {ws_bind}";
+
+/// RustDesk's rendezvous port: what a server given as a bare `host` means.
+pub const DEFAULT_SERVER_PORT: u16 = 21116;
+
+/// Flag that makes the client read its password from stdin (one line). The gateway adds it to
+/// the child's argv itself when a session has a password; a template never mentions the password.
+pub const PASSWORD_STDIN_FLAG: &str = "--password-stdin";
+
+/// A client command template must not mention `{password}`: rd-mcp hands the password to the
+/// child on its stdin (`--password-stdin`), never on its command line.
+pub fn check_client_command(template: &str) -> Result<(), String> {
+    if template.contains("{password}") {
+        return Err(format!(
+            "client command template must not contain {{password}}: rd-mcp passes the password to the client on its stdin and adds {PASSWORD_STDIN_FLAG} itself; remove [-P {{password}}] from the --client-command template (and from `client_command` in the --config file)"
+        ));
+    }
+    Ok(())
+}
+
+/// The client command used when neither `--client-command` nor the config file gives one: the
+/// client binary in the same directory as the running `rd-mcp`.
+pub fn default_client_command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the path of the running executable: {e}"))?;
+    Ok(default_client_command_in(exe.parent().ok_or("the running executable has no parent directory")?))
+}
+
+/// The product name as the CLI and the MCP server report it.
+pub const PRODUCT_NAME: &str = "rd-mcp";
+
+/// Path of the default client binary (next to the running executable).
+pub fn default_client_command_path() -> PathBuf {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(DEFAULT_CLIENT_NAME))).unwrap_or_else(|| PathBuf::from(DEFAULT_CLIENT_NAME))
+}
+
+/// `default_client_command()` for a given directory (pure, unit-tested).
+pub fn default_client_command_in(dir: &std::path::Path) -> String {
+    let path = dir.join(DEFAULT_CLIENT_NAME);
+    path.to_str().map_or_else(|| DEFAULT_CLIENT_NAME.to_string(), |p| format!("{p} {DEFAULT_CLIENT_ARGS}"))
+}
+
+/// Whether `path` is a regular file with an execute bit for its owner.
+pub fn is_executable_file(path: &std::path::Path) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let md = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(md.is_file() && md.permissions().mode() & 0o111 != 0)
+}
+
+/// Everything the gateway needs to run.
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = PRODUCT_NAME,
+    version,
+    about = "MCP server for RustDesk remote desktop"
+)]
+pub struct Config {
+    /// TOML file with the defaults for the flags below. A flag given on the command line wins.
+    /// Missing or unparsable: the gateway refuses to start.
+    #[arg(long)]
+    pub config: Option<std::path::PathBuf>,
+
+    /// Serve the control API over HTTP (the default).
+    #[arg(long, conflicts_with = "mcp")]
+    pub http: bool,
+
+    /// Print the MCP host config snippet for this installation (JSON, stdout) and exit.
+    #[arg(long, conflicts_with_all = ["mcp", "http", "doctor"])]
+    pub mcp_config: bool,
+
+    /// Check this installation (version, client binary) and exit. Non-zero when something is wrong.
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_config"])]
+    pub doctor: bool,
+
+    /// Serve the tools over MCP on stdio instead of HTTP. No token is needed; `--listen` is unused.
+    #[arg(long)]
+    pub mcp: bool,
+
+    /// HTTP control API bind address. Port 0 picks a free port and prints `LISTENING <addr>` on stdout.
+    #[arg(long, default_value = "127.0.0.1:8090")]
+    pub listen: SocketAddr,
+
+    /// Bearer token for the control API. Read from the environment variable RDAI_TOKEN.
+    #[arg(long, env = "RDAI_TOKEN", default_value = "", hide_env_values = true)]
+    pub token: String,
+
+    /// RustDesk rendezvous server (`host` or `host:port`) used when a session is created without
+    /// one and without a device. Not used for a device whose stored server is empty.
+    #[arg(long)]
+    pub default_server: Option<String>,
+
+    /// RustDesk server key used when a session is created without one. A device-level setting, not a secret.
+    #[arg(long)]
+    pub default_key: Option<String>,
+
+    /// Command template used to launch one client process per session.
+    /// Placeholders: {target_id} {server} {key} {ws_port} {ws_bind} {gateway_pid}.
+    /// {server} and {key} are optional values: a group in [brackets] is included only when
+    /// every optional value it mentions is present (with no server, `[-s {server}]` is dropped
+    /// and the client uses RustDesk's public server); outside a group they must have a value.
+    /// `{password}` is not a placeholder any more: a template that mentions it is rejected, the
+    /// password goes to the child on its stdin (`--password-stdin`).
+    /// Unset: `headless-client` in the same directory as the running rd-mcp.
+    #[arg(long)]
+    pub client_command: Option<String>,
+
+    /// First and last TCP port of the range used for the clients' loopback WebSocket APIs.
+    #[arg(long, default_value = "18080-18179")]
+    pub ws_port_range: String,
+
+    /// Idle lease: a session ends after this long without a successful call. 0 disables.
+    #[arg(long, default_value_t = 600_000)]
+    pub idle_lease_ms: u64,
+
+    /// Hard cap: a session ends this long after it was created, whatever happens. 0 disables.
+    #[arg(long, default_value_t = 3_600_000)]
+    pub hard_cap_ms: u64,
+
+    /// Status polling interval while the client is connecting (milliseconds).
+    #[arg(long, default_value_t = 500)]
+    pub poll_connecting_ms: u64,
+
+    /// Status polling interval while the client is connected (milliseconds).
+    #[arg(long, default_value_t = 2000)]
+    pub poll_connected_ms: u64,
+
+    /// SQLite file of the device store (remote devices by name, passwords encrypted).
+    /// Created on first use; default `~/.config/rd-mcp/devices.db`.
+    #[arg(long)]
+    pub devices_db: Option<std::path::PathBuf>,
+
+    /// Master key file of the device store (32 bytes, mode 0600). Created on first use, when the
+    /// store is still empty; default `~/.config/rd-mcp/devices.key`.
+    #[arg(long)]
+    pub devices_key: Option<std::path::PathBuf>,
+}
+
+impl Config {
+    /// The device store's database file: the flag, the config file, or the default.
+    pub fn devices_db_path(&self) -> PathBuf {
+        self.devices_db.clone().unwrap_or_else(default_devices_db)
+    }
+
+    /// The device store's master key file: the flag, the config file, or the default.
+    pub fn devices_key_path(&self) -> PathBuf {
+        self.devices_key.clone().unwrap_or_else(default_devices_key)
+    }
+}
+
+/// `~/.config/rd-mcp/devices.db`.
+pub fn default_devices_db() -> PathBuf {
+    default_config_dir().join("devices.db")
+}
+
+/// `~/.config/rd-mcp/devices.key`.
+pub fn default_devices_key() -> PathBuf {
+    default_config_dir().join("devices.key")
+}
+
+fn default_config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join(PRODUCT_NAME)
+}
+
+/// The `--config` file. Every key is optional. The bearer token is deliberately absent: it comes
+/// from the environment (`RDAI_TOKEN`) only. Unknown keys are an error.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    idle_lease_s: Option<u64>,
+    hard_cap_s: Option<u64>,
+    ws_port_range: Option<String>,
+    client_command: Option<String>,
+    bind: Option<SocketAddr>,
+    server: Option<ServerSection>,
+    devices_db: Option<PathBuf>,
+    devices_key: Option<PathBuf>,
+}
+
+/// `[server]` in the config file: device-level RustDesk settings.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerSection {
+    /// `host` or `host:port`
+    host: Option<String>,
+    key: Option<String>,
+}
+
+impl Config {
+    /// `--mcp` selects the MCP stdio mode; without it (or with `--http`) the HTTP API is served.
+    pub fn is_mcp(&self) -> bool {
+        self.mcp
+    }
+
+    /// Parse the command line, then layer the `--config` file under it.
+    pub fn load() -> Result<Self, String> {
+        use clap::{CommandFactory, FromArgMatches};
+        let cmd = Config::command();
+        let matches = cmd.get_matches();
+        let mut cfg = Config::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+        let from_cli = |name: &str| matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
+        let Some(path) = cfg.config.clone() else {
+            cfg.apply_default_client_command()?;
+            cfg.check_client_command()?;
+            return Ok(cfg);
+        };
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("--config {}: cannot read: {e}", path.display()))?;
+        let file: FileConfig = toml::from_str(&text).map_err(|e| format!("--config {}: cannot parse TOML: {e}", path.display()))?;
+        if let Some(h) = file.server.as_ref().and_then(|s| s.host.as_deref()) {
+            validate_server(h).map_err(|e| format!("--config {}: [server] host: {e}", path.display()))?;
+        }
+        if file.server.as_ref().and_then(|s| s.key.as_deref()).is_some_and(|k| k.contains('\0')) {
+            return Err(format!("--config {}: [server] key contains a NUL byte", path.display()));
+        }
+        cfg.apply_file(file, &from_cli);
+        cfg.ws_ports().map_err(|e| format!("--config {}: {e}", path.display()))?;
+        cfg.apply_default_client_command()?;
+        cfg.check_client_command()?;
+        Ok(cfg)
+    }
+
+    /// Refuse a client command template that names `{password}`. `--doctor` is exempt here: it
+    /// reports the problem itself (and its exit code is non-zero).
+    fn check_client_command(&self) -> Result<(), String> {
+        if self.doctor {
+            return Ok(());
+        }
+        check_client_command(self.client_command())
+    }
+
+    /// Use the default client command (the client binary next to the executable) when neither
+    /// `--client-command` nor the config file gave one. An empty string means "not given".
+    pub fn apply_default_client_command(&mut self) -> Result<(), String> {
+        if self.client_command.as_deref().unwrap_or("").trim().is_empty() {
+            self.client_command = Some(default_client_command()?);
+        }
+        Ok(())
+    }
+
+    /// The client command in force. Before `load()` / `apply_default_client_command()` `None`
+    /// means "not configured".
+    pub fn client_command(&self) -> &str {
+        self.client_command.as_deref().unwrap_or("")
+    }
+
+    /// True when the client command is the built-in default (the client binary next to `rd-mcp`).
+    pub fn uses_default_client_command(&self) -> bool {
+        default_client_command().is_ok_and(|d| Some(d) == self.client_command)
+    }
+
+    /// Overwrite every value that was not given on the command line and is present in the file.
+    fn apply_file(&mut self, file: FileConfig, from_cli: &impl Fn(&str) -> bool) {
+        let (host, key) = file.server.map_or((None, None), |s| (s.host, s.key));
+        if !from_cli("default_server") {
+            self.default_server = host;
+        }
+        if !from_cli("default_key") {
+            self.default_key = key;
+        }
+        if let (Some(v), false) = (file.bind, from_cli("listen")) {
+            self.listen = v;
+        }
+        if let (Some(v), false) = (file.client_command, from_cli("client_command")) {
+            self.client_command = Some(v);
+        }
+        if let (Some(v), false) = (file.ws_port_range, from_cli("ws_port_range")) {
+            self.ws_port_range = v;
+        }
+        if let (Some(v), false) = (file.idle_lease_s, from_cli("idle_lease_ms")) {
+            self.idle_lease_ms = v.saturating_mul(1000);
+        }
+        if let (Some(v), false) = (file.hard_cap_s, from_cli("hard_cap_ms")) {
+            self.hard_cap_ms = v.saturating_mul(1000);
+        }
+        if let (Some(v), false) = (file.devices_db, from_cli("devices_db")) {
+            self.devices_db = Some(v);
+        }
+        if let (Some(v), false) = (file.devices_key, from_cli("devices_key")) {
+            self.devices_key = Some(v);
+        }
+    }
+
+    /// Parsed WebSocket port range (inclusive).
+    pub fn ws_ports(&self) -> Result<(u16, u16), String> {
+        let (a, b) = self
+            .ws_port_range
+            .split_once('-')
+            .ok_or_else(|| format!("invalid --ws-port-range '{}', expected START-END", self.ws_port_range))?;
+        let a: u16 = a.parse().map_err(|_| "invalid --ws-port-range start".to_string())?;
+        let b: u16 = b.parse().map_err(|_| "invalid --ws-port-range end".to_string())?;
+        if a == 0 || b < a {
+            return Err("invalid --ws-port-range: need 1 <= START <= END".into());
+        }
+        Ok((a, b))
+    }
+
+    pub fn idle_lease(&self) -> Option<Duration> {
+        (self.idle_lease_ms > 0).then(|| Duration::from_millis(self.idle_lease_ms))
+    }
+
+    pub fn hard_cap(&self) -> Option<Duration> {
+        (self.hard_cap_ms > 0).then(|| Duration::from_millis(self.hard_cap_ms))
+    }
+}
+
+/// A RustDesk ID as the gateway accepts it: 1–32 ASCII letters or digits, no spaces.
+pub fn validate_target_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 32 {
+        return Err("target_id must be 1..=32 characters".into());
+    }
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("target_id must be a RustDesk ID without spaces (letters and digits only)".into());
+    }
+    Ok(())
+}
+
+/// A server given without a port, as the client's `-s` flag expects it: `host` becomes
+/// `host:21116` (RustDesk's rendezvous port, what RustDesk itself uses for a bare host name) and
+/// `[::1]` becomes `[::1]:21116`; anything with a port (`host:port`, `[::1]:21116`, also an
+/// invalid `host:`) is returned as it is, for [`validate_server`] to judge.
+pub fn normalize_server(server: &str) -> String {
+    // A port is a `:` after the last `]`, so the colons of a bracketed IPv6 literal do not count.
+    let after_host = server.rfind(']').map_or(0, |i| i + 1);
+    if server[after_host..].contains(':') {
+        server.to_string()
+    } else {
+        format!("{server}:{DEFAULT_SERVER_PORT}")
+    }
+}
+
+/// A non-empty server after [`normalize_server`]: `host` (= `host:21116`) or `host:port`. An
+/// empty server is not a value here: where one is allowed it means "RustDesk's public server"
+/// and the caller checks for it.
+pub fn validate_server(given: &str) -> Result<(), String> {
+    if given.is_empty() {
+        return Err("server must not be empty".into());
+    }
+    let server = normalize_server(given);
+    let server = server.as_str();
+    let (host, port) = server
+        .rsplit_once(':')
+        .ok_or_else(|| "server must look like host or host:port".to_string())?;
+    if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("server must look like host or host:port".into());
+    }
+    // `[::1]`: a bracketed IPv6 literal (hex digits and colons inside the brackets).
+    if host.starts_with('[') && host.ends_with(']') && host.len() > 2 {
+        if host[1..host.len() - 1].bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return Ok(());
+        }
+        return Err("server host has unsupported characters".into());
+    }
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
+        return Err("server host has unsupported characters".into());
+    }
+    Ok(())
+}
+
+/// Values substituted into the client command template. No password here on purpose: it never
+/// becomes part of argv.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchSpec<'a> {
+    pub target_id: &'a str,
+    /// `None`: the client gets no server argument and uses RustDesk's public server.
+    pub server: Option<&'a str>,
+    pub key: Option<&'a str>,
+    pub ws_port: u16,
+    pub ws_bind: &'a str,
+    /// The gateway's own pid, so a child can notice when the gateway goes away.
+    pub gateway_pid: u32,
+}
+
+/// Expand the client command template into argv.
+///
+/// Tokens are split on whitespace. A token that is exactly a placeholder is replaced by the whole
+/// value even when the value contains spaces. A `[...]` group is dropped unless every
+/// optional placeholder (`{key}`, `{server}`) inside it has a value. An optional placeholder
+/// without a value outside a group is an error.
+pub fn expand_command(template: &str, spec: &LaunchSpec<'_>) -> Result<Vec<String>, String> {
+    let mut argv = Vec::new();
+    let mut group: Option<Vec<String>> = None;
+    let mut group_ok = true;
+    for raw in template.split_whitespace() {
+        let in_group = group.is_some() || raw.starts_with('[');
+        let token = raw.trim_start_matches('[').trim_end_matches(']');
+        let mut parts = Vec::new();
+        if token.is_empty() {
+            // `[-k` / `{key}]` style tokens never produce this, but guard anyway.
+        } else {
+            if let Some(part) = substitute(token, spec, in_group, &mut group_ok)? {
+                parts.push(part);
+            }
+        }
+        if in_group {
+            let g = group.get_or_insert_with(Vec::new);
+            g.extend(parts);
+            if raw.ends_with(']') {
+                if group_ok {
+                    argv.append(group.as_mut().unwrap());
+                }
+                group = None;
+                group_ok = true;
+            }
+        } else {
+            argv.extend(parts);
+        }
+    }
+    if group.is_some() {
+        return Err("client command template has an unclosed [ group ]".into());
+    }
+    if argv.is_empty() {
+        return Err("client command template is empty".into());
+    }
+    Ok(argv)
+}
+
+/// `Ok(None)` means: the token mentioned an absent optional value inside a group and is dropped.
+fn substitute(token: &str, spec: &LaunchSpec<'_>, in_group: bool, group_ok: &mut bool) -> Result<Option<String>, String> {
+    let mut out = token.to_string();
+    if token.contains("{password}") {
+        return Err(format!("client command template must not contain {{password}}: rd-mcp passes the password to the client on its stdin ({PASSWORD_STDIN_FLAG})"));
+    }
+    for (ph, val) in [("{key}", spec.key), ("{server}", spec.server)] {
+        match val {
+            Some(v) => out = out.replace(ph, v),
+            None if out.contains(ph) => {
+                if !in_group {
+                    return Err(format!("client command template uses {ph} outside an optional [ group ]"));
+                }
+                // The whole group is dropped; this token contributes nothing.
+                *group_ok = false;
+                return Ok(None);
+            }
+            None => {}
+        }
+    }
+    let pid = spec.gateway_pid.to_string();
+    for (ph, val) in [
+        ("{target_id}", spec.target_id),
+        ("{ws_bind}", spec.ws_bind),
+        ("{gateway_pid}", pid.as_str()),
+    ] {
+        out = out.replace(ph, val);
+    }
+    out = out.replace("{ws_port}", &spec.ws_port.to_string());
+    if out.contains('{') && out.contains('}') {
+        return Err(format!("client command template has an unknown placeholder in '{out}'"));
+    }
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, FromArgMatches};
+    use std::path::Path;
+
+    #[test]
+    fn default_template_with_all_values() {
+        let spec = LaunchSpec {
+            target_id: "123456789",
+            server: Some("hbbs.example.com:21116"),
+            key: Some("k1"),
+            ws_port: 18080,
+            ws_bind: "127.0.0.1",
+            gateway_pid: 4242,
+        };
+        let argv = expand_command(&default_client_command_in(std::path::Path::new("/opt/rd-mcp")), &spec).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "/opt/rd-mcp/headless-client", "--id", "123456789", "-s", "hbbs.example.com:21116",
+                "-k", "k1", "--ws-port", "18080", "--ws-bind", "127.0.0.1"
+            ]
+        );
+    }
+
+    #[test]
+    fn optional_groups_are_dropped_when_absent() {
+        let t = "client --id {target_id} [-s {server}] [-k {key}] --ws-port {ws_port} --ws-bind {ws_bind}";
+        fn spec() -> LaunchSpec<'static> {
+            LaunchSpec { target_id: "1", server: Some("h:1"), key: None, ws_port: 2, ws_bind: "127.0.0.1", gateway_pid: 0 }
+        }
+        let spec = spec();
+        assert_eq!(
+            expand_command(t, &spec).unwrap(),
+            vec!["client", "--id", "1", "-s", "h:1", "--ws-port", "2", "--ws-bind", "127.0.0.1"]
+        );
+        let spec = LaunchSpec { key: Some(""), ..spec };
+        assert_eq!(expand_command(t, &spec).unwrap()[5..8], ["-k", "", "--ws-port"]);
+    }
+
+    #[test]
+    fn password_placeholder_is_rejected() {
+        let spec = LaunchSpec { target_id: "1", server: Some("h:1"), key: Some("k"), ws_port: 2, ws_bind: "127.0.0.1", gateway_pid: 0 };
+        for t in ["c -P {password}", "c [-P {password}]", "c {password}"] {
+            let e = expand_command(t, &spec).unwrap_err();
+            assert!(e.contains("{password}") && e.contains(PASSWORD_STDIN_FLAG), "{t}: {e}");
+            let e = check_client_command(t).unwrap_err();
+            assert!(e.contains("{password}") && e.contains(PASSWORD_STDIN_FLAG), "{t}: {e}");
+        }
+        assert!(check_client_command("c --id {target_id} [-s {server}] [-k {key}]").is_ok());
+        assert!(check_client_command(DEFAULT_CLIENT_ARGS).is_ok());
+    }
+
+    #[test]
+    fn absent_secret_outside_group_is_an_error() {
+        let spec = LaunchSpec { target_id: "1", server: Some("h:1"), key: None, ws_port: 2, ws_bind: "127.0.0.1", gateway_pid: 7 };
+        assert_eq!(expand_command("c --pp {gateway_pid}", &spec).unwrap(), vec!["c", "--pp", "7"]);
+        assert!(expand_command("c {bogus}", &spec).is_err());
+        assert!(expand_command("c [-P {password}", &spec).is_err());
+        assert!(expand_command("   ", &spec).is_err());
+    }
+
+    #[test]
+    fn id_and_server_validation() {
+        assert!(validate_target_id("123456789").is_ok());
+        assert!(validate_target_id("MYPC01").is_ok());
+        assert!(validate_target_id("123 456 789").is_err());
+        assert!(validate_target_id("").is_err());
+        assert!(validate_target_id("1;rm -rf").is_err());
+        assert!(validate_server("1.2.3.4:21116").is_ok());
+        assert!(validate_server("hbbs.example.com:21116").is_ok());
+        assert!(validate_server("1.2.3.4").is_ok(), "no port: the default port applies");
+        assert!(validate_server("[::1]").is_ok());
+        assert!(validate_server("").is_err());
+        assert!(validate_server("a b:1").is_err());
+        assert!(validate_server("host:port").is_err());
+        assert!(validate_server("host:").is_err());
+        assert!(validate_server("[fe80::1%eth0]").is_err(), "a zone id is not a host character");
+        assert!(validate_server("[::1]x").is_err());
+        assert!(validate_server("[]").is_err());
+        assert!(validate_server(":21116").is_err());
+    }
+
+    #[test]
+    fn server_without_a_port_gets_the_rendezvous_port() {
+        for (given, want) in [
+            ("host", "host:21116"),
+            ("host:21115", "host:21115"),
+            ("host:", "host:"),
+            ("host:port", "host:port"),
+            ("[::1]", "[::1]:21116"),
+            ("[::1]:21116", "[::1]:21116"),
+            ("[fe80::1]", "[fe80::1]:21116"),
+            ("host:0", "host:0"),
+        ] {
+            assert_eq!(normalize_server(given), want, "{given}");
+        }
+        assert_eq!(validate_server(&normalize_server("host")).map_err(|_| ()), Ok(()));
+        assert!(validate_server(&normalize_server("host:")).is_err());
+        assert!(validate_server(&normalize_server("host:port")).is_err());
+        assert!(validate_server(&normalize_server("[::1]")).is_ok());
+        assert!(validate_server("[fe80::1%eth0]:21116").is_err(), "a zone id is not a host character");
+        assert!(validate_server("[::1]x:21116").is_err());
+        assert!(validate_server("[]:21116").is_err());
+        assert!(validate_server(&normalize_server(":21116")).is_err());
+    }
+
+    #[test]
+    fn no_server_drops_the_group_or_is_an_error_outside_one() {
+        let none = LaunchSpec { target_id: "1", server: None, key: Some("k"), ws_port: 2, ws_bind: "127.0.0.1", gateway_pid: 0 };
+        assert_eq!(
+            expand_command(&default_client_command_in(std::path::Path::new("/opt/rd-mcp")), &none).unwrap(),
+            vec!["/opt/rd-mcp/headless-client", "--id", "1", "-k", "k", "--ws-port", "2", "--ws-bind", "127.0.0.1"],
+            "no -s at all: the client uses RustDesk's public server"
+        );
+        let e = expand_command("c --id {target_id} -s {server}", &none).unwrap_err();
+        assert!(e.contains("{server}") && e.contains("[ group ]"), "{e}");
+        // A custom template that does not mention the server needs no value.
+        assert_eq!(expand_command("c --id {target_id}", &none).unwrap(), vec!["c", "--id", "1"]);
+    }
+
+    const FILE: &str = "idle_lease_s = 120\nws_port_range = \"19000-19010\"\n[server]\nhost = \"hbbs.example.com:21116\"\nkey = \"k1\"\n";
+
+    #[test]
+    fn config_file_is_parsed_and_layers_under_the_cli() {
+        let file: FileConfig = toml::from_str(FILE).unwrap();
+        assert_eq!(file.idle_lease_s, Some(120));
+        assert_eq!(file.server.as_ref().unwrap().host.as_deref(), Some("hbbs.example.com:21116"));
+
+        let mut cfg = Config::try_parse_from(["rd-mcp"]).unwrap();
+        cfg.apply_file(file, &|_| false);
+        assert_eq!(cfg.idle_lease_ms, 120_000);
+        assert_eq!(cfg.hard_cap_ms, 3_600_000);
+        assert_eq!(cfg.ws_port_range, "19000-19010");
+        assert_eq!(cfg.default_server.as_deref(), Some("hbbs.example.com:21116"));
+        assert_eq!(cfg.default_key.as_deref(), Some("k1"));
+        assert!(cfg.client_command.is_none(), "no client command given: unset until the default is applied");
+        cfg.apply_default_client_command().unwrap();
+        assert!(cfg.uses_default_client_command());
+        assert!(cfg.client_command().ends_with(DEFAULT_CLIENT_ARGS));
+
+        // A flag given on the command line wins over the file.
+        let cmd = Config::command();
+        let matches = cmd.try_get_matches_from([
+            "rd-mcp", "--idle-lease-ms", "5000", "--default-server", "other:1", "--default-key", "k2", "--config", "/x",
+        ]).unwrap();
+        let mut cfg = Config::from_arg_matches(&matches).unwrap();
+        let from_cli = |n: &str| matches.value_source(n) == Some(clap::parser::ValueSource::CommandLine);
+        cfg.apply_file(toml::from_str(FILE).unwrap(), &from_cli);
+        assert_eq!(cfg.idle_lease_ms, 5000);
+        assert_eq!(cfg.default_server.as_deref(), Some("other:1"));
+        assert_eq!(cfg.default_key.as_deref(), Some("k2"));
+        assert_eq!(cfg.hard_cap_ms, 3_600_000);
+        assert_eq!(cfg.ws_port_range, "19000-19010", "not on the command line: file wins");
+    }
+
+    #[test]
+    fn device_store_paths_default_file_and_flag() {
+        let mut cfg = Config::try_parse_from(["rd-mcp"]).unwrap();
+        assert_eq!(cfg.devices_db_path(), default_devices_db());
+        assert_eq!(cfg.devices_key_path(), default_devices_key());
+        assert!(default_devices_db().ends_with("rd-mcp/devices.db") && default_devices_key().ends_with("rd-mcp/devices.key"));
+        // Top-level keys in the file (relative paths are taken as given).
+        let file: FileConfig = toml::from_str("devices_db = \"/etc/rd-mcp/devices.db\"\n[server]\nhost = \"h:1\"\n").unwrap();
+        assert_eq!(file.devices_db.as_deref(), Some(Path::new("/etc/rd-mcp/devices.db")));
+        assert!(file.devices_key.is_none());
+        cfg.apply_file(file, &|_| false);
+        assert_eq!(cfg.devices_db_path(), PathBuf::from("/etc/rd-mcp/devices.db"));
+        assert_eq!(cfg.devices_key_path(), default_devices_key());
+        // A flag given on the command line wins over the file.
+        let cmd = Config::command();
+        let matches = cmd.try_get_matches_from(["rd-mcp", "--devices-key", "/k/master.key", "--config", "/x"]).unwrap();
+        let mut cfg = Config::from_arg_matches(&matches).unwrap();
+        let from_cli = |n: &str| matches.value_source(n) == Some(clap::parser::ValueSource::CommandLine);
+        cfg.apply_file(toml::from_str("devices_db = \"/f.db\"\ndevices_key = \"/f.key\"\n").unwrap(), &from_cli);
+        assert_eq!(cfg.devices_db_path(), PathBuf::from("/f.db"), "not on the command line: file wins");
+        assert_eq!(cfg.devices_key_path(), PathBuf::from("/k/master.key"));
+    }
+
+    #[test]
+    fn config_file_rejects_unknown_keys_and_bad_values() {
+        assert!(toml::from_str::<FileConfig>("idle_lease = 1").is_err());
+        assert!(toml::from_str::<FileConfig>("[server]\npassword = \"x\"").is_err());
+        assert!(toml::from_str::<FileConfig>("[server]\nhost = 1").is_err());
+        assert!(toml::from_str::<FileConfig>("idle_lease_s = -1").is_err());
+        assert!(toml::from_str::<FileConfig>("bind = \"nope\"").is_err());
+        assert!(toml::from_str::<FileConfig>("").unwrap().server.is_none());
+    }
+}

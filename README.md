@@ -5,6 +5,22 @@ headless build of the RustDesk client connects with the real RustDesk protocol (
 consent login, direct or relay, self-hosted or public server), and a small gateway turns the
 session into screenshots and input for the agent.
 
+## Based on RustDesk
+
+This is **not** the RustDesk project and not a GitHub fork of it. The tree is a copy of
+[rustdesk/rustdesk](https://github.com/rustdesk/rustdesk) at tag `1.5.5`, plus a small number of
+our own commits on top (the `headless-client` binary and its WebSocket bridge). Everything
+under `src/`, `libs/`, `flutter/` and the rest is upstream code, unmodified by us.
+
+- Upstream project: **[rustdesk/rustdesk](https://github.com/rustdesk/rustdesk)**. Go there for
+  the desktop app, the server, builds and support.
+- The upstream README, as shipped with the 1.5.5 source: [`RUSTDESK_README.md`](RUSTDESK_README.md).
+  It describes how to build the RustDesk app itself. Nothing in it is needed to use this project.
+- Our changes are listed in [`docs/RUST_HEADLESS_CLIENT.md`](docs/RUST_HEADLESS_CLIENT.md):
+  `src/bin/headless.rs`, `src/headless.rs`, `src/ws_bridge.rs` and a few lines in the `Cargo.toml`
+  files. To follow a new upstream release we cherry-pick those commits onto the new tag.
+- Not affiliated with or endorsed by RustDesk. Same licence as upstream (AGPL-3.0).
+
 Two pieces, both Rust:
 
 ```

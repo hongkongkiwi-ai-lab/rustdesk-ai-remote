@@ -101,9 +101,9 @@ and `release_all` for when a run stops halfway with buttons or modifiers still h
 
 ## Status
 
-Worked on live, daily: a Samsung tablet (Android) driven over a self-hosted RustDesk server,
-including the game-style flows that need taps, swipes and navigation keys. A Windows target was
-verified in consent mode. Rough edges are listed under "Known limitations" in
+Working software, used daily by its author against real machines over a self-hosted
+RustDesk server: desktop targets (Windows, Linux) and Android devices, including taps,
+swipes and the navigation keys. Rough edges are listed under "Known limitations" in
 [`gateway/README.md`](gateway/README.md#known-limitations).
 
 Not affiliated with or endorsed by RustDesk.
@@ -113,7 +113,6 @@ Not affiliated with or endorsed by RustDesk.
 The first version (April 2026) was a proof of concept with its own agent on the target and a
 Node.js controller. It is archived in
 [`spele1100/rustdesk-ai-remote-legacy`](https://github.com/spele1100/rustdesk-ai-remote-legacy).
-The design notes for the current architecture are in [`docs/PROJECT_V2.md`](docs/PROJECT_V2.md).
 
 ## License
 

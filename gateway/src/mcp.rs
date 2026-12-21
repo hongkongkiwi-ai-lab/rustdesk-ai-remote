@@ -477,7 +477,11 @@ impl Gateway {
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder
+                    .create(parent)
                     .map_err(|e| format!("cannot create parent dir for {}: {e}", path.display()))?;
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
@@ -492,10 +496,41 @@ impl Gateway {
                 ));
             }
         }
-        let listener = tokio::net::UnixListener::bind(path)
-            .map_err(|e| format!("cannot bind Unix socket {}: {e}", path.display()))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("cannot chmod 0600 {}: {e}", path.display()))?;
+        // Bind inside a private 0700 staging dir next to `path`, chmod 0600, then rename into place
+        // so there is no TOCTOU window where the socket exists with default umask permissions.
+        let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let stage_dir = parent_dir.join(format!(".rd-mcp-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        let listener = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut db = std::fs::DirBuilder::new();
+            db.mode(0o700);
+            if db.create(&stage_dir).is_ok() {
+                let staged_path = stage_dir.join("s.sock");
+                let l = tokio::net::UnixListener::bind(&staged_path)
+                    .map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        format!("cannot bind Unix socket {}: {e}", path.display())
+                    })?;
+                std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        format!("cannot chmod 0600 {}: {e}", path.display())
+                    })?;
+                if let Err(e) = std::fs::rename(&staged_path, path) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(format!("cannot move Unix socket into {}: {e}", path.display()));
+                }
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                l
+            } else {
+                let l = tokio::net::UnixListener::bind(path)
+                    .map_err(|e| format!("cannot bind Unix socket {}: {e}", path.display()))?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("cannot chmod 0600 {}: {e}", path.display()))?;
+                l
+            }
+        };
         tracing::info!(socket = %path.display(), "MCP Unix domain socket listening");
 
         // Cap concurrent Unix socket peers so a runaway client cannot exhaust file descriptors.
@@ -583,7 +618,18 @@ async fn authenticate_unix_peer(
         }
         let text = String::from_utf8(line).map_err(|_| "AUTH line is not UTF-8".to_string())?;
         let token = text.trim_end_matches('\r').strip_prefix("AUTH ").unwrap_or("").trim();
-        let Some(identity) = manager.policy().authenticate(token) else {
+        let identity = if let Some(id) = manager.policy().authenticate(token) {
+            Some(id)
+        } else if let Some(api) = manager.rustdesk_api() {
+            api.authenticate(token).await.map(|u| AgentIdentity::RustDeskUser {
+                username: u.username,
+                is_admin: u.is_admin,
+                access_token: std::sync::Arc::new(zeroize::Zeroizing::new(token.to_string())),
+            })
+        } else {
+            None
+        };
+        let Some(identity) = identity else {
             let _ = write_half.write_all(b"ERR unauthorized\n").await;
             let _ = write_half.shutdown().await;
             return Err("invalid Unix socket AUTH token".into());
@@ -595,10 +641,10 @@ async fn authenticate_unix_peer(
         return Ok((tokio::io::join(reader, write_half), identity));
     }
 
-    if manager.policy().has_any_http_token() {
+    if manager.policy().has_any_http_token() || manager.rustdesk_api().is_some() {
         let _ = write_half.write_all(b"ERR AUTH required\n").await;
         let _ = write_half.shutdown().await;
-        return Err("Unix socket AUTH <token> required when gateway tokens are configured".into());
+        return Err("Unix socket AUTH <token> required when gateway authentication is configured".into());
     }
 
     Ok((tokio::io::join(reader, write_half), default_actor))

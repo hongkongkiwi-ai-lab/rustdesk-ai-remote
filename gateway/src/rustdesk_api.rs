@@ -99,7 +99,7 @@ impl RustDeskApiClient {
             .await
             .ok();
 
-        let user = match res {
+        let (user, cache_ttl) = match res {
             Some(resp) if resp.status().is_success() => {
                 let bytes = crate::policy::read_capped_bytes(resp, 1024 * 1024).await.ok()?;
                 let body: Value = serde_json::from_slice(&bytes).ok()?;
@@ -110,34 +110,43 @@ impl RustDeskApiClient {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)?;
                 let is_admin = body.get("is_admin").and_then(Value::as_bool).unwrap_or(false);
-                Some(RustDeskApiUser { username: name, is_admin })
+                (Some(RustDeskApiUser { username: name, is_admin }), Some(CACHE_TTL))
             }
-            _ => None,
+            Some(resp)
+                if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                    || resp.status() == reqwest::StatusCode::FORBIDDEN =>
+            {
+                // Negatively cache explicit auth rejections briefly; do not cache 5xx/network blips.
+                (None, Some(Duration::from_secs(5)))
+            }
+            _ => (None, None),
         };
 
-        if let Ok(mut cache) = self.cache.lock() {
-            const MAX_AUTH_CACHE: usize = 4096;
-            if cache.len() >= MAX_AUTH_CACHE {
-                let now = Instant::now();
-                cache.retain(|_, v| v.expires_at > now);
+        if let Some(ttl) = cache_ttl {
+            if let Ok(mut cache) = self.cache.lock() {
+                const MAX_AUTH_CACHE: usize = 4096;
                 if cache.len() >= MAX_AUTH_CACHE {
-                    // Drop negative entries first; if still full, skip caching negative results.
-                    cache.retain(|_, v| v.user.is_some());
-                    if cache.len() >= MAX_AUTH_CACHE && user.is_some() {
-                        if let Some(evict_key) = cache.keys().next().copied() {
-                            cache.remove(&evict_key);
+                    let now = Instant::now();
+                    cache.retain(|_, v| v.expires_at > now);
+                    if cache.len() >= MAX_AUTH_CACHE {
+                        // Drop negative entries first; if still full, skip caching negative results.
+                        cache.retain(|_, v| v.user.is_some());
+                        if cache.len() >= MAX_AUTH_CACHE && user.is_some() {
+                            if let Some(evict_key) = cache.keys().next().copied() {
+                                cache.remove(&evict_key);
+                            }
                         }
                     }
                 }
-            }
-            if cache.len() < MAX_AUTH_CACHE {
-                cache.insert(
-                    key,
-                    CacheEntry {
-                        user: user.clone(),
-                        expires_at: Instant::now() + CACHE_TTL,
-                    },
-                );
+                if cache.len() < MAX_AUTH_CACHE {
+                    cache.insert(
+                        key,
+                        CacheEntry {
+                            user: user.clone(),
+                            expires_at: Instant::now() + ttl,
+                        },
+                    );
+                }
             }
         }
         user

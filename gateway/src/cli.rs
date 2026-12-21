@@ -130,19 +130,19 @@ pub fn mcp_config_for_client(
         }
         "codex" => {
             if let Some((listen, path, tls)) = http {
-                let url = http_url(listen, path, tls);
+                let url = toml::Value::String(http_url(listen, path, tls)).to_string();
                 Ok(format!(
-                    "[mcp_servers.{MCP_SERVER_KEY}]\nurl = {url:?}\nbearer_token_env_var = \"RDAI_TOKEN\"\n"
+                    "[mcp_servers.{MCP_SERVER_KEY}]\nurl = {url}\nbearer_token_env_var = \"RDAI_TOKEN\"\n"
                 ))
             } else {
+                let cmd_toml = toml::Value::String(exe_str.into_owned()).to_string();
                 let args_toml = args
                     .iter()
-                    .map(|a| format!("{:?}", a))
+                    .map(|a| toml::Value::String(a.clone()).to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
                 Ok(format!(
-                    "[mcp_servers.{MCP_SERVER_KEY}]\ncommand = {:?}\nargs = [{args_toml}]\n",
-                    exe_str
+                    "[mcp_servers.{MCP_SERVER_KEY}]\ncommand = {cmd_toml}\nargs = [{args_toml}]\n"
                 ))
             }
         }

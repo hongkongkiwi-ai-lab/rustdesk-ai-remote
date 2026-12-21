@@ -33,10 +33,12 @@ jobs:
           workspaces: gateway
       - name: Run gateway test suite
         working-directory: gateway
+        env:
+          RDMCP_UPDATE_REPO: ${{ github.repository }}
         run: cargo test --locked
 
-  build-binaries:
-    name: Build precompiled binaries (${{ matrix.arch }})
+  build-linux:
+    name: Build Linux binaries (${{ matrix.arch }})
     needs: gateway-test
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_container == 'true'
     strategy:
@@ -81,6 +83,8 @@ jobs:
           VCPKG_FORCE_SYSTEM_BINARIES: "1"
         run: cargo build --release --bin headless-client --features headless
       - name: Build rd-mcp gateway & release tarball
+        env:
+          RDMCP_UPDATE_REPO: ${{ github.repository }}
         run: |
           cd gateway
           ./scripts/build-release.sh --client ../target/release/headless-client --out ../dist
@@ -90,26 +94,62 @@ jobs:
           cp gateway/target/release/rd-mcp gateway/target/release/rd-mcp-devices target/release/headless-client dist/bin-${{ matrix.arch }}/
       - uses: actions/upload-artifact@v4
         with:
-          name: binaries-${{ matrix.arch }}
+          name: binaries-linux-${{ matrix.arch }}
           path: |
             dist/bin-${{ matrix.arch }}/*
             dist/rd-mcp-*.tar.gz
 
+  build-macos:
+    name: Build macOS gateway binaries (${{ matrix.target }})
+    needs: gateway-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gateway
+      - name: Build rd-mcp & rd-mcp-devices for ${{ matrix.target }}
+        working-directory: gateway
+        env:
+          RDMCP_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --bin rd-mcp --bin rd-mcp-devices
+          version=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
+          stage=$(mktemp -d)
+          cp "target/${{ matrix.target }}/release/rd-mcp" "$stage/rd-mcp"
+          cp "target/${{ matrix.target }}/release/rd-mcp-devices" "$stage/rd-mcp-devices"
+          cp README.md "$stage/README.md"
+          cp ../LICENSE "$stage/LICENSE"
+          chmod 755 "$stage/rd-mcp" "$stage/rd-mcp-devices"
+          mkdir -p ../dist
+          tar -C "$stage" -czf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" rd-mcp rd-mcp-devices README.md LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-macos-${{ matrix.target }}
+          path: dist/rd-mcp-*.tar.gz
+
   publish-container:
     name: Publish multi-arch OCI image (Docker & Apple Containers)
-    needs: build-binaries
+    needs: build-linux
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: binaries-*
+          pattern: binaries-linux-*
           path: artifacts
       - name: Prepare per-arch binary staging directories
         run: |
           mkdir -p dist/linux-amd64 dist/linux-arm64
-          cp artifacts/binaries-amd64/bin-amd64/* dist/linux-amd64/
-          cp artifacts/binaries-arm64/bin-arm64/* dist/linux-arm64/
+          cp artifacts/binaries-linux-amd64/bin-amd64/* dist/linux-amd64/
+          cp artifacts/binaries-linux-arm64/bin-arm64/* dist/linux-arm64/
           chmod +x dist/linux-amd64/* dist/linux-arm64/*
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -122,7 +162,6 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME:-latest}"
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          # Build per-arch images from precompiled binaries, then combine into one OCI manifest
           docker buildx build --platform linux/amd64 \
             -f docker/Dockerfile.prebuilt --build-arg BIN_DIR=dist/linux-amd64 \
             -t "${IMAGE}:${TAG}-amd64" --push .
@@ -133,8 +172,8 @@ jobs:
             "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
 
   github-release:
-    name: Create GitHub Release
-    needs: build-binaries
+    name: Create GitHub Release & Notify Homebrew Tap
+    needs: [build-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
@@ -142,11 +181,24 @@ jobs:
         with:
           pattern: binaries-*
           path: artifacts
-      - name: Publish tarballs to GitHub Release
+      - name: Collect tarballs and generate SHA256SUMS
+        run: |
+          mkdir -p release-assets
+          find artifacts -name 'rd-mcp-*.tar.gz' -exec cp {} release-assets/ \;
+          (cd release-assets && sha256sum rd-mcp-*.tar.gz > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+      - name: Publish tarballs and SHA256SUMS to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            artifacts/binaries-amd64/*.tar.gz \
-            artifacts/binaries-arm64/*.tar.gz \
-            --generate-notes
+          gh release create "${GITHUB_REF_NAME}" release-assets/* --generate-notes
+      - name: Trigger Homebrew tap auto-update immediately (if HOMEBREW_TAP_TOKEN is configured)
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+            "https://api.github.com/repos/hongkongkiwi-ai-lab/homebrew-rustdesk-ai-remote/dispatches" \
+            -d "{\"event_type\":\"release-published\",\"client_payload\":{\"tag\":\"${GITHUB_REF_NAME}\"}}"

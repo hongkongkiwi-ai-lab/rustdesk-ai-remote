@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod policy;
 pub mod recording;
 pub mod rustdesk_api;
+pub mod self_update;
 pub mod session;
 pub mod state_store;
 pub mod timeutil;

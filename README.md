@@ -46,13 +46,27 @@ Linux only for the gateway and the client. The target can be any platform RustDe
 
 ## Quick start
 
-### 1. Install the release
+### 1. Install the release (Homebrew, tarball, or self-update)
+
+**Homebrew (macOS & Linux):**
 
 ```bash
-tar -xzf rd-mcp-<version>-x86_64-unknown-linux-gnu.tar.gz -C /tmp/rd-mcp-release
+brew tap hongkongkiwi-ai-lab/rustdesk-ai-remote
+brew install rd-mcp
+# or build latest main:
+brew install --HEAD hongkongkiwi-ai-lab/rustdesk-ai-remote/rd-mcp
+```
+
+**Release tarball + built-in self-update:**
+
+```bash
+tar -xzf rd-mcp-<version>-<target>.tar.gz -C /tmp/rd-mcp-release
 /tmp/rd-mcp-release/install.sh                    # -> $HOME/.local/opt/rd-mcp (or $RDMCP_PREFIX)
 ~/.local/opt/rd-mcp/rd-mcp --doctor                # health check
+~/.local/opt/rd-mcp/rd-mcp --self-update           # check & install latest release (SHA-256 verified)
 ```
+
+To bake a custom fork or mirror into `--self-update` at compile time, set `RDMCP_UPDATE_REPO=owner/repo` (or `RDMCP_UPDATE_BASE_URL=https://...`) when running `cargo build --release` in `gateway/` (defaults to `hongkongkiwi-ai-lab/rustdesk-ai-remote`). Runtime overrides: `--update-repo`, `--update-url`, `--self-update-check`, `--self-update-version`.
 
 Or build from source (see below). `headless-client` must sit next to `rd-mcp`.
 

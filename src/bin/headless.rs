@@ -345,6 +345,8 @@ fn main() {
                                                             bridge.update_screen_size(sd.display as usize, sd.width, sd.height);
                                                         }
                                                         frame_buffer.clear();
+                                                        keyframe_requested = false;
+                                                        bridge.invalidate_decoded_frame();
                                                         log::info!("[headless] Display switched to {} ({}x{})", sd.display, sd.width, sd.height);
                                                     }
                                                 }
@@ -435,13 +437,9 @@ fn main() {
                                             None => Err("No frame yet".to_owned()),
                                             Some(frame_at) => decode_latest_frame(codec, &frames, screen_w, screen_h, &out_path)
                                                 .map_err(|e| e.to_string())
-                                                .and_then(|written| {
-                                                    if written {
-                                                        let bytes = std::fs::read(&out_path).map_err(|e| e.to_string())?;
-                                                        Ok((frame_at, bytes))
-                                                    } else {
-                                                        Err("No frame yet".to_owned())
-                                                    }
+                                                .and_then(|maybe_bytes| match maybe_bytes {
+                                                    Some(bytes) => Ok((frame_at, bytes)),
+                                                    None => Err("No frame yet".to_owned()),
                                                 }),
                                         };
                                         match res {
@@ -495,10 +493,12 @@ fn main() {
                         }
                     }
                 }
-                // The session loop ended: report why, and keep serving the
-                // WebSocket API (until the process is killed) so that the
-                // `status` reply can be read.
+                // The session loop ended: report why, drop receivers so ws_bridge
+                // rejects new commands/decodes immediately, and keep serving
+                // `status` until the process is killed.
                 bridge.set_disconnected(&disconnect_reason);
+                drop(command_rx);
+                drop(decode_rx);
                 std::future::pending::<()>().await;
             }
         }
@@ -584,8 +584,12 @@ async fn run_terminal_worker(
             }
             ws_bridge::TerminalOp::Read { timeout_ms } => {
                 if let Some(s) = active_stream.as_mut() {
-                    let out = read_terminal_output(s, timeout_ms, None).await;
-                    serde_json::json!({"type": "terminal_output", "output": out})
+                    let (out, closed) = read_terminal_output(s, timeout_ms, None).await;
+                    if closed {
+                        active_stream = None;
+                        terminal_open = false;
+                    }
+                    serde_json::json!({"type": "terminal_output", "output": out, "closed": closed})
                 } else {
                     serde_json::json!({"type": "error", "message": "terminal not open"})
                 }
@@ -594,8 +598,15 @@ async fn run_terminal_worker(
                 if let Err(e) = ensure_terminal_stream(&mut active_stream, &mut terminal_open, 24, 120, &id, &key, &token, &password, bridge.clone()).await {
                     serde_json::json!({"type": "error", "message": e})
                 } else if let Some(s) = active_stream.as_mut() {
-                    let marker = format!("__RDMCP_DONE_{}__", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-                    let wrapped = format!("{command}; echo {marker}:$?\n");
+                    let nonce = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let marker = format!("__RDMCP_DONE_{nonce}__");
+                    // Split the marker literal across quotes so PTY echo never matches `{marker}:<digits>`.
+                    let wrapped = format!(
+                        "{command}; printf '\\n%s%s:%d\\n' '__RDMCP_DONE_' '{nonce}__' \"$?\"\n"
+                    );
                     let mut td = TerminalData::new();
                     td.terminal_id = 1;
                     td.data = wrapped.into_bytes().into();
@@ -608,16 +619,19 @@ async fn run_terminal_worker(
                         terminal_open = false;
                         serde_json::json!({"type": "error", "message": format!("terminal exec send failed: {e}")})
                     } else {
-                        let out = read_terminal_output(s, timeout_ms, Some(&marker)).await;
+                        let (out, closed) = read_terminal_output(s, timeout_ms, Some(&marker)).await;
+                        if closed {
+                            active_stream = None;
+                            terminal_open = false;
+                        }
                         let mut exit_code: Option<i32> = None;
                         let mut cleaned = String::new();
                         for line in out.lines() {
-                            if let Some(pos) = line.find(&format!("{marker}:")) {
-                                let code_str = &line[pos + marker.len() + 1..];
-                                exit_code = code_str.trim().parse::<i32>().ok();
+                            if let Some(code) = parse_terminal_marker_line(line, &marker) {
+                                exit_code = Some(code);
                                 continue;
                             }
-                            if line.contains(&marker) {
+                            if line.contains(&marker) || line.contains("'__RDMCP_DONE_'") {
                                 continue;
                             }
                             cleaned.push_str(line);
@@ -721,8 +735,23 @@ async fn ensure_terminal_stream(
     Ok(())
 }
 
-async fn read_terminal_output(stream: &mut Stream, timeout_ms: u64, stop_marker: Option<&str>) -> String {
+fn parse_terminal_marker_line(line: &str, marker: &str) -> Option<i32> {
+    let prefix = format!("{marker}:");
+    let pos = line.find(&prefix)?;
+    let rest = line[pos + prefix.len()..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse::<i32>().ok()
+}
+
+async fn read_terminal_output(stream: &mut Stream, timeout_ms: u64, stop_marker: Option<&str>) -> (String, bool) {
     let mut out = String::new();
+    let mut closed = false;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(100));
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -743,7 +772,7 @@ async fn read_terminal_output(stream: &mut Stream, timeout_ms: u64, stop_marker:
                                 };
                                 out.push_str(&String::from_utf8_lossy(&raw));
                                 if let Some(marker) = stop_marker {
-                                    if out.contains(&format!("{marker}:")) {
+                                    if out.lines().any(|l| parse_terminal_marker_line(l, marker).is_some()) {
                                         break;
                                     }
                                 }
@@ -752,20 +781,27 @@ async fn read_terminal_output(stream: &mut Stream, timeout_ms: u64, stop_marker:
                                 out.push_str(&format!("\n[terminal error] {}\n", e.message));
                                 break;
                             }
-                            Some(terminal_response::Union::Closed(_)) => break,
+                            Some(terminal_response::Union::Closed(_)) => {
+                                closed = true;
+                                break;
+                            }
                             _ => {}
                         }
                     }
                 }
             }
-            _ => {
+            Ok(None) | Ok(Some(Err(_))) => {
+                closed = true;
+                break;
+            }
+            Err(_) => {
                 if stop_marker.is_none() && !out.is_empty() {
                     break;
                 }
             }
         }
     }
-    out
+    (out, closed)
 }
 
 /// File-transfer worker: handles `FileOpRequest`s over an on-demand `ConnType::FILE_TRANSFER`
@@ -993,7 +1029,7 @@ async fn execute_file_op(
                     }
                 }
             }
-            serde_json::json!({"type": "ok", "path": path})
+            serde_json::json!({"type": "error", "message": format!("mkdir timed out or stream closed for {path}")})
         }
         ws_bridge::FileOp::Remove { path } => {
             let mut fa = FileAction::new();
@@ -1018,7 +1054,7 @@ async fn execute_file_op(
                     }
                 }
             }
-            serde_json::json!({"type": "ok", "path": path})
+            serde_json::json!({"type": "error", "message": format!("remove timed out or stream closed for {path}")})
         }
     }
 }
@@ -1076,45 +1112,48 @@ const MAX_GOP_FRAMES: usize = 90;
 
 /// Decode the NEWEST frame of `frames` (a whole GOP, keyframe first) to PNG
 /// using ffmpeg. Supports VP9, VP8, AV1 (via IVF) and H.264 / H.265 (via Annex-B).
-fn decode_latest_frame(codec: VideoCodec, frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str) -> ResultType<bool> {
+/// Returns the decoded PNG bytes so callers never race on the shared `out_path`.
+fn decode_latest_frame(codec: VideoCodec, frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str) -> ResultType<Option<Vec<u8>>> {
     if frames.is_empty() || w == 0 || h == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let pid = std::process::id();
+    static DECODE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let decode_id = DECODE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let in_path = match codec {
         VideoCodec::Vp9 => {
-            let p = ws_bridge::frame_ivf_path();
+            let p = format!("/tmp/headless-{pid}-{decode_id}.ivf");
             write_ivf(&p, b"VP90", frames, w, h)?;
             p
         }
         VideoCodec::Vp8 => {
-            let p = ws_bridge::frame_ivf_path();
+            let p = format!("/tmp/headless-{pid}-{decode_id}.ivf");
             write_ivf(&p, b"VP80", frames, w, h)?;
             p
         }
         VideoCodec::Av1 => {
-            let p = ws_bridge::frame_ivf_path();
+            let p = format!("/tmp/headless-{pid}-{decode_id}.ivf");
             write_ivf(&p, b"AV01", frames, w, h)?;
             p
         }
         VideoCodec::H264 => {
-            let p = format!("/tmp/headless-{pid}.h264");
+            let p = format!("/tmp/headless-{pid}-{decode_id}.h264");
             write_annexb(&p, frames)?;
             p
         }
         VideoCodec::H265 => {
-            let p = format!("/tmp/headless-{pid}.hevc");
+            let p = format!("/tmp/headless-{pid}-{decode_id}.hevc");
             write_annexb(&p, frames)?;
             p
         }
     };
-    static DECODE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let decode_id = DECODE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = format!("{}.tmp{}-{}.png", out_path, pid, decode_id);
     let select = format!("select=eq(n\\,{})", frames.len() - 1);
     let output = std::process::Command::new("ffmpeg")
         .args(["-y", "-i", &in_path, "-vf", &select, "-vsync", "0", "-update", "1", &tmp_path])
-        .output()?;
+        .output();
+    let _ = std::fs::remove_file(&in_path);
+    let output = output?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // Only log real errors, not "no frame to decode" (normal between keyframes)
@@ -1122,10 +1161,11 @@ fn decode_latest_frame(codec: VideoCodec, frames: &[(Vec<u8>, i64)], w: i32, h: 
             log::warn!("[headless] ffmpeg: {}", stderr.lines().last().unwrap_or(""));
         }
         let _ = std::fs::remove_file(&tmp_path);
-        return Ok(false);
+        return Ok(None);
     }
-    std::fs::rename(&tmp_path, out_path)?;
-    Ok(true)
+    let bytes = std::fs::read(&tmp_path)?;
+    let _ = std::fs::rename(&tmp_path, out_path);
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]

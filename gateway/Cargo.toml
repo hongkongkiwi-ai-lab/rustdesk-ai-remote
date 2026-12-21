@@ -1,6 +1,6 @@
 [package]
 name = "rd-mcp"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "MCP server for RustDesk remote desktop (stdio MCP, optional HTTP; works with a headless RustDesk 1.5.5 client)"
 license = "AGPL-3.0-only"

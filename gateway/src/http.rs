@@ -35,7 +35,10 @@ pub const INPUT_TYPES: &[&str] = &[
     "click",
     "rightclick",
     "doubleclick",
+    "tripleclick",
+    "middleclick",
     "drag",
+    "drag_path",
     "scroll",
     "keydown",
     "keyup",
@@ -62,6 +65,9 @@ pub fn router(manager: Arc<Manager>) -> Router {
             .route("/sessions", post(create).get(list))
             .route("/sessions/{id}", get(status).delete(delete_session))
             .route("/sessions/{id}/screenshot", post(screenshot))
+            .route("/sessions/{id}/find_text", post(find_text))
+            .route("/sessions/{id}/click_text", post(click_text))
+            .route("/sessions/{id}/click_mark", post(click_mark))
             .route("/sessions/{id}/input", post(input))
             .route("/sessions/{id}/input/batch", post(input))
             .route("/sessions/{id}/reconnect", post(reconnect))
@@ -261,6 +267,120 @@ async fn screenshot(
     };
     Ok(Json(
         m.screenshot_for(&id, opts, SCREENSHOT_TIMEOUT, &actor, Instant::now()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct FindTextBody {
+    query: String,
+    #[serde(default)]
+    max_results: Option<usize>,
+    #[serde(default)]
+    min_score: Option<u32>,
+    #[serde(default)]
+    case_sensitive: Option<bool>,
+    #[serde(default)]
+    crop: Option<crate::image_util::CropRect>,
+}
+
+async fn find_text(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    Json(body): Json<FindTextBody>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        m.find_text_for(
+            &id,
+            &body.query,
+            body.max_results.unwrap_or(10),
+            body.min_score.unwrap_or(40),
+            body.case_sensitive.unwrap_or(false),
+            body.crop,
+            &actor,
+            Instant::now(),
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ClickTextBody {
+    query: String,
+    #[serde(default)]
+    occurrence: Option<usize>,
+    #[serde(default)]
+    button: Option<String>,
+    #[serde(default)]
+    min_score: Option<u32>,
+    #[serde(default)]
+    case_sensitive: Option<bool>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    wait_settle_ms: Option<u64>,
+    #[serde(default)]
+    return_screenshot: Option<bool>,
+}
+
+async fn click_text(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    Json(body): Json<ClickTextBody>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        m.click_text_for(
+            &id,
+            &body.query,
+            body.occurrence.unwrap_or(0),
+            body.button.as_deref().unwrap_or("left"),
+            body.min_score.unwrap_or(40),
+            body.case_sensitive.unwrap_or(false),
+            body.dry_run.unwrap_or(false),
+            body.wait_settle_ms,
+            body.return_screenshot.unwrap_or(false),
+            ScreenshotOptions::default(),
+            &actor,
+            Instant::now(),
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ClickMarkBody {
+    #[serde(default)]
+    mark: Option<u32>,
+    #[serde(default)]
+    cell: Option<String>,
+    #[serde(default)]
+    button: Option<String>,
+    #[serde(default)]
+    wait_settle_ms: Option<u64>,
+    #[serde(default)]
+    return_screenshot: Option<bool>,
+}
+
+async fn click_mark(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    Json(body): Json<ClickMarkBody>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        m.click_mark_for(
+            &id,
+            body.mark,
+            body.cell.as_deref(),
+            body.button.as_deref().unwrap_or("left"),
+            body.wait_settle_ms,
+            body.return_screenshot.unwrap_or(false),
+            ScreenshotOptions::default(),
+            &actor,
+            Instant::now(),
+        )
+        .await?,
     ))
 }
 

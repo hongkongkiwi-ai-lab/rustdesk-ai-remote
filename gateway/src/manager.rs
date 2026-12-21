@@ -12,7 +12,7 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -40,9 +40,11 @@ use crate::error::ApiError;
 use crate::image_util::{self, ScreenshotOptions};
 use crate::lease::{Expiry, Lease};
 use crate::metrics::Telemetry;
+use crate::ocr::{self, OcrMark};
 use crate::policy::{check_approval_webhook, AgentIdentity, InputRateLimiter, PolicyRegistry};
 use crate::recording::{RecordingMeta, SessionRecorder};
 use crate::rustdesk_api::RustDeskApiClient;
+use crate::step_trace::{ActionHistoryEntry, SettleOutcome, StepTraceEntry, StepTracer};
 use crate::session::{ConnState, SessionInfo};
 use crate::state_store::{PersistedSession, SessionStateStore};
 use crate::wol;
@@ -224,7 +226,11 @@ enum Cmd {
     },
 }
 
-/// Per-session fast-path state (dims, 32x18 signature, ETag screenshot cache, loop detector).
+/// Maximum number of compact recent action entries kept per session for `session_status`.
+const MAX_ACTION_HISTORY: usize = 20;
+
+/// Per-session fast-path state (dims, 32x18 signature, ETag screenshot cache, loop detector,
+/// OCR marks, grid metadata, and compact action history).
 #[derive(Default)]
 struct SessionFastState {
     native_dims: Option<(u32, u32)>,
@@ -232,6 +238,9 @@ struct SessionFastState {
     last_shot_sig: Option<Vec<u8>>,
     shot_cache: Option<(image_util::ScreenshotCacheKey, Value)>,
     loop_detector: LoopDetector,
+    last_marks: Vec<OcrMark>,
+    last_grid_dims: Option<(u32, u32)>,
+    action_history: VecDeque<ActionHistoryEntry>,
 }
 
 /// One live session: its record, QA recorder, fast-path state, plus the channel to its supervisor.
@@ -332,6 +341,7 @@ pub struct Manager {
     rate_limiter: InputRateLimiter,
     telemetry: Arc<Telemetry>,
     state_store: Arc<SessionStateStore>,
+    step_tracer: Option<Arc<StepTracer>>,
     rustdesk_api: Option<RustDeskApiClient>,
     ports: Arc<PortAllocator>,
     next_id: AtomicU64,
@@ -347,12 +357,14 @@ impl Manager {
             None => None,
         };
         let state_store = Arc::new(SessionStateStore::load(cfg.sessions_state_file.clone()));
+        let step_tracer = cfg.step_trace.clone().map(|p| Arc::new(StepTracer::new(p)));
         Ok(Manager {
             cfg,
             policy,
             rate_limiter: InputRateLimiter::default(),
             telemetry: Arc::new(Telemetry::new()),
             state_store,
+            step_tracer,
             rustdesk_api,
             ports: Arc::new(PortAllocator::new(ws_ports)),
             next_id: AtomicU64::new(1),
@@ -716,8 +728,38 @@ impl Manager {
 
     pub async fn status_for(&self, id: &str, actor: &AgentIdentity, now: Instant) -> Result<Value, ApiError> {
         let s = self.get_for(id, actor).await?;
-        let view = s.info.lock().await.view(now);
+        let mut view = s.info.lock().await.view(now);
+        if let Ok(fast) = s.fast.lock() {
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("recent_actions".into(), json!(fast.action_history));
+                obj.insert("loop_detector".into(), fast.loop_detector.summary());
+            }
+        }
         Ok(view)
+    }
+
+    /// Sleep up to `dur` in short slices (<= 250ms), returning an error immediately if the
+    /// session disconnects or closes before the sleep finishes.
+    async fn sleep_while_connected(&self, session: &Session, dur: Duration) -> Result<(), ApiError> {
+        if dur.is_zero() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + dur;
+        loop {
+            let state = session.info.lock().await.state;
+            if state != ConnState::Connected {
+                return Err(ApiError::conflict(json!({
+                    "error": "session disconnected during wait",
+                    "state": state.as_str(),
+                })));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let step = (deadline - now).min(Duration::from_millis(250));
+            tokio::time::sleep(step).await;
+        }
     }
 
     /// List named devices from the local device store (and RustDesk Pro/API address book if
@@ -1047,13 +1089,67 @@ impl Manager {
 
         let raw_w = raw_reply.get("width").and_then(Value::as_u64).map(|v| v as u32);
         let raw_h = raw_reply.get("height").and_then(Value::as_u64).map(|v| v as u32);
-        let mut reply = image_util::postprocess_reply(raw_reply, &opts)?;
+
+        // Optional OCR Set-of-Marks extraction before resize/overlay.
+        let mut marks_for_draw: Option<Vec<OcrMark>> = None;
+        let mut marks_native: Option<Vec<OcrMark>> = None;
+        if opts.ocr_marks && raw_reply.get("type").and_then(Value::as_str) == Some("screenshot") {
+            let data_b64 = raw_reply
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::internal("screenshot reply missing data"))?;
+            let raw_bytes = STANDARD
+                .decode(data_b64)
+                .map_err(|e| ApiError::internal(format!("invalid base64 from client: {e}")))?;
+            let ocr_png = if let Some(c) = opts.crop {
+                let img = image::load_from_memory(&raw_bytes)
+                    .map_err(|e| ApiError::internal(format!("failed to decode screenshot for OCR: {e}")))?;
+                let (iw, ih) = (img.width(), img.height());
+                if c.x >= iw || c.y >= ih {
+                    return Err(ApiError::bad_request(format!(
+                        "crop origin ({}, {}) is outside image bounds ({iw}x{ih})",
+                        c.x, c.y
+                    )));
+                }
+                let cropped = img.crop_imm(c.x, c.y, c.width.min(iw - c.x), c.height.min(ih - c.y));
+                let mut buf = Vec::new();
+                cropped
+                    .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                    .map_err(|e| ApiError::internal(format!("PNG encode for OCR failed: {e}")))?;
+                buf
+            } else {
+                raw_bytes
+            };
+            let boxes = ocr::run_ocr(&ocr_png).await?;
+            let local_marks = ocr::boxes_to_marks(&boxes, 60);
+            let (ox, oy) = opts.crop.map(|c| (c.x, c.y)).unwrap_or((0, 0));
+            let native: Vec<OcrMark> = local_marks
+                .iter()
+                .map(|m| OcrMark {
+                    id: m.id,
+                    text: m.text.clone(),
+                    x: m.x.saturating_add(ox),
+                    y: m.y.saturating_add(oy),
+                    width: m.width,
+                    height: m.height,
+                    center_x: m.center_x.saturating_add(ox),
+                    center_y: m.center_y.saturating_add(oy),
+                })
+                .collect();
+            marks_for_draw = Some(local_marks);
+            marks_native = Some(native);
+        }
+
+        let mut reply = image_util::postprocess_reply_with_marks(raw_reply, &opts, marks_for_draw.as_deref())?;
+        if let Some(ref native) = marks_native {
+            reply["marks"] = json!(native);
+        }
         if raw_gen > 0 && reply.get("frame_gen").is_none() {
             reply["frame_gen"] = json!(raw_gen);
         }
         if reply.get("type").and_then(Value::as_str) == Some("screenshot") {
             self.telemetry.screenshots_total.fetch_add(1, Ordering::Relaxed);
-            // Update native/screenshot dimensions, 32x18 signature, and ETag cache.
+            // Update native/screenshot dimensions, 32x18 signature, OCR marks, grid dims, and ETag cache.
             let status_dims = {
                 let info = session.info.lock().await;
                 info.last_status.as_ref().and_then(|s| s.get("screen")).and_then(parse_screen_dims)
@@ -1083,6 +1179,12 @@ impl Manager {
                 if let Some(s) = sig {
                     fast.last_shot_sig = Some(s);
                 }
+                if let Some(native) = marks_native {
+                    fast.last_marks = native;
+                }
+                if opts.grid {
+                    fast.last_grid_dims = Some(opts.effective_grid_dims());
+                }
                 if raw_gen > 0 {
                     fast.shot_cache = Some((opts.cache_key(raw_gen), reply.clone()));
                 }
@@ -1100,7 +1202,7 @@ impl Manager {
     }
 
     /// Execute one or a batch of input commands with optional coordinate-space mapping,
-    /// clipboard-paste fast-path for long text, PandaDive-style settle wait, post-action
+    /// clipboard-paste fast-path for long text, visual settle wait, post-action
     /// screenshot, and loop-detection warnings.
     pub async fn input_enhanced_for(
         &self,
@@ -1133,41 +1235,164 @@ impl Manager {
             (status_dims.or(fast_native), fast_shot, platform)
         };
 
+        let action_start = Instant::now();
         let delay = Duration::from_millis(req.delay_ms.min(5_000));
         let mut results = Vec::with_capacity(req.commands.len());
         let mut last_cmd = Value::Null;
+        let mut last_kind = String::new();
 
         for (idx, raw_cmd) in req.commands.iter().enumerate() {
             let (validated, kind) = crate::http::input_command(raw_cmd)?;
             let mapped = agent_helpers::map_command_coords(&validated, req.coord_space, native_dims, shot_dims)?;
             last_cmd = mapped.clone();
+            last_kind = kind.clone();
 
-            // Optional clipboard-paste fast-path for long `type` strings.
             let reply = if kind == "type" {
                 let text = mapped.get("text").and_then(Value::as_str).unwrap_or("");
+                let submit = mapped.get("submit").and_then(Value::as_bool).unwrap_or(false);
                 let use_paste = req
                     .paste_threshold
                     .is_some_and(|th| th > 0 && text.chars().count() >= th);
-                if use_paste {
+                let mut res = if use_paste {
                     self.clipboard_set_for(id, Some(text), None, actor, Instant::now()).await?;
                     let modifier = if peer_platform.contains("mac") { "meta" } else { "ctrl" };
                     let paste_cmd = json!({"type": "hotkey", "key": "v", "modifiers": [modifier]});
                     self.forward_for(id, paste_cmd, timeout, Some("type"), actor, Instant::now()).await?
                 } else {
-                    self.forward_for(id, mapped, timeout, Some(&kind), actor, now).await?
+                    // Strip gateway-only `submit` field before forwarding to headless-client.
+                    let mut fwd = mapped.clone();
+                    if let Some(o) = fwd.as_object_mut() {
+                        o.remove("submit");
+                    }
+                    self.forward_for(id, fwd, timeout, Some(&kind), actor, now).await?
+                };
+                if submit {
+                    res = self
+                        .forward_for(
+                            id,
+                            json!({"type": "key", "key": "Return"}),
+                            timeout,
+                            Some("key"),
+                            actor,
+                            Instant::now(),
+                        )
+                        .await?;
                 }
+                res
+            } else if kind == "tripleclick" {
+                let x = mapped
+                    .get("x")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| ApiError::bad_request("tripleclick requires integer x and y"))?;
+                let y = mapped
+                    .get("y")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| ApiError::bad_request("tripleclick requires integer x and y"))?;
+                let mut res = json!({"type": "ok"});
+                for click_i in 0..3 {
+                    res = self
+                        .forward_for(
+                            id,
+                            json!({"type": "click", "x": x, "y": y}),
+                            timeout,
+                            Some("tripleclick"),
+                            actor,
+                            Instant::now(),
+                        )
+                        .await?;
+                    if click_i < 2 {
+                        self.sleep_while_connected(&session, Duration::from_millis(40)).await?;
+                    }
+                }
+                res
+            } else if kind == "middleclick" {
+                let x = mapped
+                    .get("x")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| ApiError::bad_request("middleclick requires integer x and y"))?;
+                let y = mapped
+                    .get("y")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| ApiError::bad_request("middleclick requires integer x and y"))?;
+                self.forward_for(
+                    id,
+                    json!({"type": "mousedown", "x": x, "y": y, "button": "middle"}),
+                    timeout,
+                    Some("middleclick"),
+                    actor,
+                    Instant::now(),
+                )
+                .await?;
+                self.forward_for(
+                    id,
+                    json!({"type": "mouseup", "x": x, "y": y, "button": "middle"}),
+                    timeout,
+                    Some("middleclick"),
+                    actor,
+                    Instant::now(),
+                )
+                .await?
+            } else if kind == "drag_path" || (kind == "drag" && mapped.get("waypoints").is_some()) {
+                let wps = agent_helpers::parse_waypoints(&mapped)?;
+                let steps = mapped
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(6) as usize;
+                let step_delay_ms = mapped
+                    .get("step_delay_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(12)
+                    .min(200);
+                let button = mapped.get("button").and_then(Value::as_str).unwrap_or("left");
+                let pts = agent_helpers::interpolate_waypoints(&wps, steps);
+                let (x0, y0) = pts[0];
+                self.forward_for(
+                    id,
+                    json!({"type": "mousedown", "x": x0, "y": y0, "button": button}),
+                    timeout,
+                    Some("drag_path"),
+                    actor,
+                    Instant::now(),
+                )
+                .await?;
+                for &(px, py) in pts.iter().skip(1) {
+                    if step_delay_ms > 0 {
+                        self.sleep_while_connected(&session, Duration::from_millis(step_delay_ms))
+                            .await?;
+                    }
+                    self.forward_for(
+                        id,
+                        json!({"type": "mousemove", "x": px, "y": py}),
+                        timeout,
+                        Some("drag_path"),
+                        actor,
+                        Instant::now(),
+                    )
+                    .await?;
+                }
+                let &(xl, yl) = pts.last().unwrap_or(&(x0, y0));
+                self.forward_for(
+                    id,
+                    json!({"type": "mouseup", "x": xl, "y": yl, "button": button}),
+                    timeout,
+                    Some("drag_path"),
+                    actor,
+                    Instant::now(),
+                )
+                .await?
             } else {
                 self.forward_for(id, mapped, timeout, Some(&kind), actor, Instant::now()).await?
             };
             results.push(reply);
             if !delay.is_zero() && idx + 1 < req.commands.len() {
-                tokio::time::sleep(delay).await;
+                self.sleep_while_connected(&session, delay).await?;
             }
         }
 
-        // Optional settle wait (PandaDive SettleDetector) or legacy fixed sleep + post-action screenshot.
+        // Optional visual settle wait (`SettleDetector`) or legacy fixed sleep + post-action screenshot.
         let mut post_shot: Option<Value> = None;
         let mut settled_ms: Option<u64> = None;
+        let mut settle_outcome = SettleOutcome::None;
         if let Some(max_ms) = req.wait_settle_ms {
             let start = Instant::now();
             let mut detector = image_util::SettleDetector::new(Duration::from_millis(max_ms));
@@ -1185,13 +1410,15 @@ impl Manager {
                 post_shot = Some(shot);
                 if detector.observe(elapsed, &sig) {
                     settled_ms = Some(elapsed.as_millis() as u64);
+                    settle_outcome = detector.outcome(elapsed);
                     break;
                 }
-                tokio::time::sleep(poll).await;
+                self.sleep_while_connected(&session, poll).await?;
             }
         } else if let Some(ms) = req.screenshot_after_ms {
             if ms > 0 {
-                tokio::time::sleep(Duration::from_millis(ms.min(10_000))).await;
+                self.sleep_while_connected(&session, Duration::from_millis(ms.min(10_000)))
+                    .await?;
             }
             if req.return_screenshot {
                 post_shot = Some(
@@ -1222,6 +1449,57 @@ impl Manager {
             })
             .unwrap_or(agent_helpers::LoopVerdict::Ok);
 
+        // Record content-free step trace & per-session compact action history.
+        let coords = last_cmd
+            .get("x")
+            .or_else(|| last_cmd.get("x1"))
+            .and_then(Value::as_i64)
+            .zip(
+                last_cmd
+                    .get("y")
+                    .or_else(|| last_cmd.get("y1"))
+                    .and_then(Value::as_i64),
+            );
+        let text_len = last_cmd
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|s| s.chars().count());
+        let key = last_cmd
+            .get("key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let trace_entry = StepTraceEntry {
+            ts_ms: crate::timeutil::now_ms(),
+            session_id: id.to_string(),
+            agent: actor.agent_name().map(ToString::to_string),
+            kind: if req.commands.len() > 1 {
+                format!("batch:{last_kind}")
+            } else {
+                last_kind
+            },
+            coords,
+            text_len,
+            key,
+            duration_ms: action_start.elapsed().as_millis() as u64,
+            settle: settle_outcome,
+            settled_ms,
+            ok: true,
+            loop_verdict: if loop_verdict == agent_helpers::LoopVerdict::Ok {
+                None
+            } else {
+                Some(loop_verdict.as_str())
+            },
+        };
+        if let Some(tracer) = &self.step_tracer {
+            tracer.record(&trace_entry);
+        }
+        if let Ok(mut fast) = session.fast.lock() {
+            fast.action_history.push_back(ActionHistoryEntry::from(&trace_entry));
+            while fast.action_history.len() > MAX_ACTION_HISTORY {
+                fast.action_history.pop_front();
+            }
+        }
+
         let mut out = if results.len() == 1 {
             results.pop().unwrap_or_else(|| json!({"type": "ok"}))
         } else {
@@ -1233,6 +1511,7 @@ impl Manager {
         };
         if let Some(ms) = settled_ms {
             out["settled_ms"] = json!(ms);
+            out["settle_outcome"] = json!(settle_outcome);
         }
         if let Some(msg) = loop_verdict.message() {
             out["loop_warning"] = json!(msg);
@@ -1243,6 +1522,193 @@ impl Manager {
             }
         }
         Ok(out)
+    }
+
+    /// Run OCR on a fresh PNG screenshot and return fuzzy-ranked matches for `query`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn find_text_for(
+        &self,
+        id: &str,
+        query: &str,
+        max_results: usize,
+        min_score: u32,
+        case_sensitive: bool,
+        crop: Option<image_util::CropRect>,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if query.trim().is_empty() {
+            return Err(ApiError::bad_request("query must not be empty"));
+        }
+        let opts = ScreenshotOptions {
+            format: Some(image_util::ImageFormatKind::Png),
+            crop,
+            ..Default::default()
+        };
+        let shot = self
+            .screenshot_for(id, opts, Duration::from_secs(10), actor, now)
+            .await?;
+        let b64 = shot
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::upstream("screenshot missing image data"))?;
+        let png_bytes = STANDARD
+            .decode(b64)
+            .map_err(|e| ApiError::internal(format!("OCR screenshot decode: {e}")))?;
+        let boxes = ocr::run_ocr(&png_bytes).await?;
+        let (ox, oy) = crop.map(|c| (c.x, c.y)).unwrap_or((0, 0));
+        let mut matches = ocr::rank_boxes(query, &boxes, min_score, case_sensitive, max_results);
+        if ox > 0 || oy > 0 {
+            for m in &mut matches {
+                m.x = m.x.saturating_add(ox);
+                m.y = m.y.saturating_add(oy);
+                m.center_x = m.center_x.saturating_add(ox);
+                m.center_y = m.center_y.saturating_add(oy);
+            }
+        }
+        Ok(json!({
+            "query": query,
+            "count": matches.len(),
+            "frame_gen": shot.get("frame_gen").cloned().unwrap_or(Value::Null),
+            "matches": matches,
+        }))
+    }
+
+    /// Find UI text via OCR + fuzzy ranker and click the `occurrence`-th best match.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn click_text_for(
+        &self,
+        id: &str,
+        query: &str,
+        occurrence: usize,
+        button: &str,
+        min_score: u32,
+        case_sensitive: bool,
+        dry_run: bool,
+        wait_settle_ms: Option<u64>,
+        return_screenshot: bool,
+        screenshot_opts: ScreenshotOptions,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        let found = self
+            .find_text_for(id, query, occurrence.saturating_add(10), min_score, case_sensitive, None, actor, now)
+            .await?;
+        let matches = found["matches"].as_array().cloned().unwrap_or_default();
+        let chosen = matches.get(occurrence).ok_or_else(|| {
+            ApiError::not_found(format!(
+                "no OCR match #{occurrence} found for \"{query}\" (total matches: {})",
+                matches.len()
+            ))
+        })?;
+        let cx = chosen["center_x"].as_i64().unwrap_or(0);
+        let cy = chosen["center_y"].as_i64().unwrap_or(0);
+        if dry_run {
+            return Ok(json!({
+                "type": "ok",
+                "dry_run": true,
+                "clicked": false,
+                "match": chosen,
+                "x": cx,
+                "y": cy,
+            }));
+        }
+        let click_cmd = click_command_for_button(button, cx, cy)?;
+        let req = EnhancedInputRequest {
+            commands: vec![click_cmd],
+            wait_settle_ms,
+            return_screenshot,
+            screenshot_opts,
+            ..Default::default()
+        };
+        let mut res = self
+            .input_enhanced_for(id, req, Duration::from_secs(3), actor, Instant::now())
+            .await?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("clicked".into(), json!(true));
+            obj.insert("match".into(), chosen.clone());
+            obj.insert("x".into(), json!(cx));
+            obj.insert("y".into(), json!(cy));
+        }
+        Ok(res)
+    }
+
+    /// Click either a numbered OCR Set-of-Marks target (`mark: 3`) or a grid cell (`cell: "C4"`)
+    /// from the session's most recent annotated screenshot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn click_mark_for(
+        &self,
+        id: &str,
+        mark: Option<u32>,
+        cell: Option<&str>,
+        button: &str,
+        wait_settle_ms: Option<u64>,
+        return_screenshot: bool,
+        screenshot_opts: ScreenshotOptions,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        let session = self.get_for(id, actor).await?;
+        let (x, y, target_meta) = match (mark, cell) {
+            (Some(mark_id), None) => {
+                let found = session
+                    .fast
+                    .lock()
+                    .ok()
+                    .and_then(|fast| fast.last_marks.iter().find(|m| m.id == mark_id).cloned())
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!(
+                            "mark #{mark_id} not found (take a screenshot with ocr_marks=true first)"
+                        ))
+                    })?;
+                (found.center_x as i64, found.center_y as i64, json!({"mark": found}))
+            }
+            (None, Some(cell_str)) => {
+                let (native_dims, grid_dims) = {
+                    let info = session.info.lock().await;
+                    let status_dims = info
+                        .last_status
+                        .as_ref()
+                        .and_then(|s| s.get("screen"))
+                        .and_then(parse_screen_dims);
+                    let (fnat, fgrid) = session
+                        .fast
+                        .lock()
+                        .ok()
+                        .map(|f| (f.native_dims, f.last_grid_dims))
+                        .unwrap_or((None, None));
+                    (status_dims.or(fnat), fgrid.unwrap_or((8, 6)))
+                };
+                let (nw, nh) = native_dims.ok_or_else(|| {
+                    ApiError::bad_request("grid click requires known screen dimensions (take a screenshot first)")
+                })?;
+                let (cx, cy) = image_util::parse_grid_cell(cell_str, nw, nh, grid_dims.0, grid_dims.1)?;
+                (cx, cy, json!({"cell": cell_str.to_ascii_uppercase(), "grid": [grid_dims.0, grid_dims.1]}))
+            }
+            (Some(_), Some(_)) => {
+                return Err(ApiError::bad_request("specify either `mark` or `cell`, not both"));
+            }
+            (None, None) => {
+                return Err(ApiError::bad_request("either `mark` or `cell` is required"));
+            }
+        };
+        let click_cmd = click_command_for_button(button, x, y)?;
+        let req = EnhancedInputRequest {
+            commands: vec![click_cmd],
+            wait_settle_ms,
+            return_screenshot,
+            screenshot_opts,
+            ..Default::default()
+        };
+        let mut res = self
+            .input_enhanced_for(id, req, Duration::from_secs(3), actor, now)
+            .await?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("x".into(), json!(x));
+            obj.insert("y".into(), json!(y));
+            obj.insert("target".into(), target_meta);
+        }
+        Ok(res)
     }
 
     /// Read the remote clipboard (returns `{"type":"clipboard","text":"..."}`).
@@ -1455,6 +1921,7 @@ impl Manager {
         actor: &AgentIdentity,
         now: Instant,
     ) -> Result<Value, ApiError> {
+        let session = self.get_for(id, actor).await?;
         let mode = mode.unwrap_or("change");
         let start = Instant::now();
         let max_dur = Duration::from_secs(timeout_s.min(120));
@@ -1476,14 +1943,16 @@ impl Manager {
                     .unwrap_or_default();
                 let elapsed = start.elapsed();
                 if detector.observe(elapsed, &sig) {
+                    let outcome = detector.outcome(elapsed);
                     return Ok(json!({
-                        "changed": true,
-                        "settled": true,
+                        "changed": outcome == SettleOutcome::Changed,
+                        "settled": outcome != SettleOutcome::Timeout,
+                        "settle_outcome": outcome,
                         "elapsed_ms": elapsed.as_millis() as u64,
                         "screenshot": shot,
                     }));
                 }
-                tokio::time::sleep(poll).await;
+                self.sleep_while_connected(&session, poll).await?;
             }
         }
 
@@ -1502,7 +1971,7 @@ impl Manager {
         let mut last_max_cell = 0u8;
 
         while Instant::now() < deadline {
-            tokio::time::sleep(poll).await;
+            self.sleep_while_connected(&session, poll).await?;
             let shot = self
                 .screenshot_for(id, opts.clone(), Duration::from_secs(10), actor, Instant::now())
                 .await?;
@@ -2182,6 +2651,23 @@ fn listener_pid(port: u16) -> Option<u32> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.trim().parse::<u32>().ok())
+}
+
+/// Build a click/doubleclick/tripleclick/rightclick/middleclick command JSON for `(x, y)`.
+fn click_command_for_button(button: &str, x: i64, y: i64) -> Result<Value, ApiError> {
+    let kind = match button {
+        "left" | "" => "click",
+        "right" => "rightclick",
+        "double" => "doubleclick",
+        "triple" => "tripleclick",
+        "middle" => "middleclick",
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "invalid button \"{other}\"; allowed: left, right, double, triple, middle"
+            )));
+        }
+    };
+    Ok(json!({"type": kind, "x": x, "y": y}))
 }
 
 /// Parse `status.screen` in either `[width, height]` or `{"width": w, "height": h}` form.

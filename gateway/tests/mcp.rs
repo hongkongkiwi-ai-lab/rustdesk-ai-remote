@@ -12,11 +12,14 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// The 1x1 PNG the mock answers every screenshot with.
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-const TOOLS: [&str; 16] = [
+const TOOLS: [&str; 19] = [
+    "click_mark",
+    "click_text",
     "clipboard",
     "close_session",
     "connect",
     "file_transfer",
+    "find_text",
     "input",
     "kill_all",
     "list_devices",

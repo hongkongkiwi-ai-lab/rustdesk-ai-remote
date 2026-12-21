@@ -1,4 +1,4 @@
-//! Agent speed & reliability helpers inspired by PandaDive:
+//! Agent speed & reliability helpers:
 //! - Coordinate-space mapping (`native`, `screenshot`, `normalized`) so agents can click in
 //!   downscaled screenshot coordinates or `0.0..=1.0` normalized space without math errors.
 //! - Escalating `LoopDetector` that spots 1-, 2-, or 3-step repeating action cycles when the
@@ -47,7 +47,11 @@ pub fn map_command_coords(
     let Some(obj) = cmd.as_object() else {
         return Ok(cmd.clone());
     };
-    let has_coords = obj.contains_key("x") || obj.contains_key("y") || obj.contains_key("x1") || obj.contains_key("x2");
+    let has_coords = obj.contains_key("x")
+        || obj.contains_key("y")
+        || obj.contains_key("x1")
+        || obj.contains_key("x2")
+        || obj.contains_key("waypoints");
     if !has_coords {
         return Ok(cmd.clone());
     }
@@ -94,7 +98,74 @@ pub fn map_command_coords(
             out.insert(yk.into(), Value::from(map_axis(yv, nh, sh, yk)?));
         }
     }
+    if let Some(wps) = obj.get("waypoints") {
+        let arr = wps
+            .as_array()
+            .ok_or_else(|| ApiError::bad_request("waypoints must be an array of [x, y] pairs"))?;
+        let mut mapped_wps = Vec::with_capacity(arr.len());
+        for pt in arr {
+            let pair = pt
+                .as_array()
+                .filter(|p| p.len() == 2)
+                .ok_or_else(|| ApiError::bad_request("each waypoint must be a [x, y] pair"))?;
+            let mx = map_axis(&pair[0], nw, sw, "waypoint.x")?;
+            let my = map_axis(&pair[1], nh, sh, "waypoint.y")?;
+            mapped_wps.push(serde_json::json!([mx, my]));
+        }
+        out.insert("waypoints".into(), Value::Array(mapped_wps));
+    }
     Ok(Value::Object(out))
+}
+
+/// Extract and validate `[[x, y], ...]` waypoints from a `drag` / `drag_path` command.
+pub fn parse_waypoints(cmd: &Value) -> Result<Vec<(i64, i64)>, ApiError> {
+    let arr = cmd
+        .get("waypoints")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::bad_request("drag_path requires a `waypoints` array of [x, y] points"))?;
+    if arr.len() < 2 {
+        return Err(ApiError::bad_request("waypoints must contain at least 2 [x, y] points"));
+    }
+    let mut pts = Vec::with_capacity(arr.len());
+    for pt in arr {
+        let pair = pt
+            .as_array()
+            .filter(|p| p.len() == 2)
+            .ok_or_else(|| ApiError::bad_request("each waypoint must be a [x, y] pair"))?;
+        let x = pair[0]
+            .as_f64()
+            .ok_or_else(|| ApiError::bad_request("waypoint x must be a number"))?
+            .round() as i64;
+        let y = pair[1]
+            .as_f64()
+            .ok_or_else(|| ApiError::bad_request("waypoint y must be a number"))?
+            .round() as i64;
+        pts.push((x, y));
+    }
+    Ok(pts)
+}
+
+/// Interpolate intermediate points between consecutive waypoints for smooth pointer dragging.
+pub fn interpolate_waypoints(waypoints: &[(i64, i64)], steps_per_segment: usize) -> Vec<(i64, i64)> {
+    if waypoints.len() < 2 {
+        return waypoints.to_vec();
+    }
+    let steps = steps_per_segment.clamp(1, 50);
+    let mut out = Vec::with_capacity(waypoints.len() * steps);
+    out.push(waypoints[0]);
+    for seg in waypoints.windows(2) {
+        let (x0, y0) = seg[0];
+        let (x1, y1) = seg[1];
+        for s in 1..=steps {
+            let t = s as f64 / steps as f64;
+            let x = (x0 as f64 + (x1 - x0) as f64 * t).round() as i64;
+            let y = (y0 as f64 + (y1 - y0) as f64 * t).round() as i64;
+            if out.last().copied() != Some((x, y)) {
+                out.push((x, y));
+            }
+        }
+    }
+    out
 }
 
 /// Request options for enhanced single or batched input execution.
@@ -127,6 +198,14 @@ pub enum LoopVerdict {
 }
 
 impl LoopVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Note => "note",
+            Self::Warn => "warn",
+        }
+    }
+
     pub fn message(self) -> Option<&'static str> {
         match self {
             Self::Ok => None,
@@ -195,6 +274,23 @@ pub struct LoopDetector {
 }
 
 impl LoopDetector {
+    /// Current verdict without recording a new action.
+    pub fn verdict(&self) -> LoopVerdict {
+        match self.strikes {
+            0 => LoopVerdict::Ok,
+            1 => LoopVerdict::Note,
+            _ => LoopVerdict::Warn,
+        }
+    }
+
+    /// Compact summary exposed in `session_status`.
+    pub fn summary(&self) -> Value {
+        serde_json::json!({
+            "strikes": self.strikes,
+            "verdict": self.verdict().as_str(),
+        })
+    }
+
     /// Record an executed command and optional post-action 32x18 screen signature.
     pub fn record(&mut self, cmd: &Value, native_dims: Option<(u32, u32)>, post_sig: Option<&[u8]>) -> LoopVerdict {
         // If we have both previous and current screen signatures and the screen changed meaningfully,

@@ -117,6 +117,88 @@ struct ScreenshotArgs {
     /// Optional ETag frame generation: skip re-encoding and return `unchanged: true` if unchanged
     #[serde(default, skip_serializing_if = "Option::is_none")]
     if_changed_since: Option<u64>,
+    /// Draw a labeled coordinate grid (`A1`..`H6`) over the screenshot to aid click accuracy
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid: Option<bool>,
+    /// Optional grid column count (default 8, range 2..=26)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid_cols: Option<u32>,
+    /// Optional grid row count (default 6, range 2..=26)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid_rows: Option<u32>,
+    /// Run OCR and draw numbered Set-of-Marks boxes (`[1]`, `[2]`, ...) clickable via `click_mark`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ocr_marks: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FindTextArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// UI text/label to search for on screen (fuzzy matched)
+    query: String,
+    /// Maximum matches to return (default 10)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_results: Option<usize>,
+    /// Minimum fuzzy match score 0..=100 (default 40)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_score: Option<u32>,
+    /// Match case sensitively (default false)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    case_sensitive: Option<bool>,
+    /// Optional region crop in remote screen coordinates
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<CropArgs>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ClickTextArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// UI text/label to find via OCR and click
+    query: String,
+    /// 0-based match index when multiple matches exist (default 0 = best match)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    occurrence: Option<usize>,
+    /// Click type: `left` (default), `right`, `double`, `triple`, or `middle`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    button: Option<String>,
+    /// Minimum fuzzy match score 0..=100 (default 40)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_score: Option<u32>,
+    /// Match case sensitively (default false)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    case_sensitive: Option<bool>,
+    /// If true, return the matched coordinates without sending a click
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dry_run: Option<bool>,
+    /// Wait up to this many ms for the screen to settle after clicking
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_settle_ms: Option<u64>,
+    /// Return a post-action screenshot in the same call
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_screenshot: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ClickMarkArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// Numbered Set-of-Marks ID from the most recent `screenshot(ocr_marks: true)`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<u32>,
+    /// Grid cell label (e.g. `C4`) from the most recent `screenshot(grid: true)`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cell: Option<String>,
+    /// Click type: `left` (default), `right`, `double`, `triple`, or `middle`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    button: Option<String>,
+    /// Wait up to this many ms for the screen to settle after clicking
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_settle_ms: Option<u64>,
+    /// Return a post-action screenshot in the same call
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_screenshot: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -306,6 +388,59 @@ impl Gateway {
         }
         Ok(())
     }
+
+    /// Serve MCP JSON-RPC over a `0600` local Unix domain socket, allowing multiple local agents
+    /// to share one gateway without binding any TCP port.
+    #[cfg(unix)]
+    pub async fn serve_unix_socket(
+        manager: Arc<Manager>,
+        default_actor: AgentIdentity,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create parent dir for {}: {e}", path.display()))?;
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_socket() {
+                let _ = std::fs::remove_file(path);
+            } else {
+                return Err(format!(
+                    "--mcp-socket path {} already exists and is not a Unix socket",
+                    path.display()
+                ));
+            }
+        }
+        let listener = tokio::net::UnixListener::bind(path)
+            .map_err(|e| format!("cannot bind Unix socket {}: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot chmod 0600 {}: {e}", path.display()))?;
+        tracing::info!(socket = %path.display(), "MCP Unix domain socket listening");
+
+        loop {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .map_err(|e| format!("Unix socket accept failed: {e}"))?;
+            let mgr = manager.clone();
+            let actor = default_actor.clone();
+            tokio::spawn(async move {
+                let gw = Gateway::with_actor(mgr, actor);
+                match serve_server(gw, stream).await {
+                    Ok(service) => {
+                        let _ = service.waiting().await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "MCP Unix socket client error");
+                    }
+                }
+            });
+        }
+    }
 }
 
 #[tool_router]
@@ -432,6 +567,47 @@ impl Gateway {
         let actor = self.actor(&ctx);
         outcome(self.do_wait_screen_change(a, &actor).await)
     }
+
+    #[tool(description = "Search the remote screen for UI text via OCR + fuzzy ranking, returning native pixel coordinates")]
+    async fn find_text(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<FindTextArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        let crop = match a.crop {
+            Some(c) => {
+                if c.width == 0 || c.height == 0 {
+                    return outcome(Err(ApiError::bad_request("crop width and height must be > 0")));
+                }
+                Some(CropRect { x: c.x, y: c.y, width: c.width, height: c.height })
+            }
+            None => None,
+        };
+        outcome(
+            self.manager
+                .find_text_for(
+                    &a.id,
+                    &a.query,
+                    a.max_results.unwrap_or(10),
+                    a.min_score.unwrap_or(40),
+                    a.case_sensitive.unwrap_or(false),
+                    crop,
+                    &actor,
+                    Instant::now(),
+                )
+                .await
+                .map(ok),
+        )
+    }
+
+    #[tool(description = "Find UI text on the remote screen via OCR + fuzzy ranking and click it directly")]
+    async fn click_text(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ClickTextArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_click_text(a, &actor).await)
+    }
+
+    #[tool(description = "Click a numbered OCR mark (from screenshot ocr_marks=true) or grid cell like 'C4' (from screenshot grid=true)")]
+    async fn click_mark(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ClickMarkArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_click_mark(a, &actor).await)
+    }
 }
 
 impl Gateway {
@@ -516,6 +692,10 @@ impl Gateway {
             crop,
             grayscale: a.grayscale.unwrap_or(false),
             if_changed_since: a.if_changed_since,
+            grid: a.grid.unwrap_or(false),
+            grid_cols: a.grid_cols,
+            grid_rows: a.grid_rows,
+            ocr_marks: a.ocr_marks.unwrap_or(false),
         };
         let mut reply = None;
         for attempt in 0..=NO_FRAME_RETRIES {
@@ -635,6 +815,65 @@ impl Gateway {
         Ok(tool_res)
     }
 
+    async fn do_click_text(&self, a: ClickTextArgs, actor: &AgentIdentity) -> Result<CallToolResult, ApiError> {
+        let return_screenshot = a.return_screenshot.unwrap_or(a.wait_settle_ms.is_some());
+        let mut value = self
+            .manager
+            .click_text_for(
+                &a.id,
+                &a.query,
+                a.occurrence.unwrap_or(0),
+                a.button.as_deref().unwrap_or("left"),
+                a.min_score.unwrap_or(40),
+                a.case_sensitive.unwrap_or(false),
+                a.dry_run.unwrap_or(false),
+                a.wait_settle_ms,
+                return_screenshot,
+                ScreenshotOptions::default(),
+                actor,
+                Instant::now(),
+            )
+            .await?;
+        if let Some(shot) = value.as_object_mut().and_then(|o| o.remove("screenshot")) {
+            let (img_block, meta_text) = screenshot_blocks(&shot)?;
+            let mut res = CallToolResult::success(vec![
+                ContentBlock::text(format!("{value} {meta_text}")),
+                img_block,
+            ]);
+            res.structured_content = Some(value);
+            return Ok(res);
+        }
+        Ok(ok(value))
+    }
+
+    async fn do_click_mark(&self, a: ClickMarkArgs, actor: &AgentIdentity) -> Result<CallToolResult, ApiError> {
+        let return_screenshot = a.return_screenshot.unwrap_or(a.wait_settle_ms.is_some());
+        let mut value = self
+            .manager
+            .click_mark_for(
+                &a.id,
+                a.mark,
+                a.cell.as_deref(),
+                a.button.as_deref().unwrap_or("left"),
+                a.wait_settle_ms,
+                return_screenshot,
+                ScreenshotOptions::default(),
+                actor,
+                Instant::now(),
+            )
+            .await?;
+        if let Some(shot) = value.as_object_mut().and_then(|o| o.remove("screenshot")) {
+            let (img_block, meta_text) = screenshot_blocks(&shot)?;
+            let mut res = CallToolResult::success(vec![
+                ContentBlock::text(format!("{value} {meta_text}")),
+                img_block,
+            ]);
+            res.structured_content = Some(value);
+            return Ok(res);
+        }
+        Ok(ok(value))
+    }
+
     async fn do_clipboard(&self, a: ClipboardArgs, actor: &AgentIdentity) -> Result<Value, ApiError> {
         match a.action.as_str() {
             "get" => self.manager.clipboard_get_for(&a.id, actor, Instant::now()).await,
@@ -693,8 +932,28 @@ fn screenshot_reply_to_tool_result(r: &Value) -> Result<CallToolResult, ApiError
     if r.get("unchanged").and_then(Value::as_bool) == Some(true) {
         return Ok(ok(r.clone()));
     }
-    let (img, text) = screenshot_blocks(r)?;
-    Ok(CallToolResult::success(vec![img, ContentBlock::text(text)]))
+    let (img, mut text) = screenshot_blocks(r)?;
+    let mut meta = json!({
+        "width": r["width"],
+        "height": r["height"],
+        "age_ms": r["age_ms"],
+        "frame_gen": r.get("frame_gen").cloned().unwrap_or(Value::Null),
+    });
+    if let Some(grid) = r.get("grid") {
+        meta["grid"] = grid.clone();
+        text.push_str(&format!(" grid={}x{}", grid["cols"], grid["rows"]));
+    }
+    if let Some(marks) = r.get("marks") {
+        meta["marks"] = marks.clone();
+        if let Some(arr) = marks.as_array() {
+            text.push_str(&format!(" marks={}", arr.len()));
+        }
+    }
+    let mut res = CallToolResult::success(vec![img, ContentBlock::text(text)]);
+    if r.get("grid").is_some() || r.get("marks").is_some() {
+        res.structured_content = Some(meta);
+    }
+    Ok(res)
 }
 
 fn ok(v: Value) -> CallToolResult {

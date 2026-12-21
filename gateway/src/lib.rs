@@ -6,6 +6,7 @@ pub mod agent_helpers;
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod decision;
 pub mod devices;
 pub mod devices_tui;
 pub mod error;

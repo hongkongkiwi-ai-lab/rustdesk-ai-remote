@@ -7,12 +7,18 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::error::ApiError;
+
+/// Single-flight OCR concurrency gate so overlapping local OCR calls fail fast with HTTP 503
+/// instead of queueing unboundedly and saturating CPU.
+static OCR_CONCURRENCY: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
 /// A single detected text box in native image coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,15 +64,22 @@ pub struct RankedTextMatch {
     pub confidence: f32,
 }
 
-/// Normalize text for fuzzy UI label matching (lowercase, collapse whitespace, trim outer punctuation).
+/// Normalize text for fuzzy UI label matching (lowercase, expand `&` to ` and `, collapse
+/// whitespace, trim outer punctuation).
 pub fn normalize_label(s: &str) -> String {
     let trimmed = s
         .trim()
-        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace());
-    let mut out = String::with_capacity(trimmed.len());
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace() && c != '&');
+    let mut out = String::with_capacity(trimmed.len() + 4);
     let mut prev_space = false;
     for ch in trimmed.chars() {
-        if ch.is_whitespace() {
+        if ch == '&' {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+            }
+            out.push_str("and ");
+            prev_space = true;
+        } else if ch.is_whitespace() {
             if !prev_space && !out.is_empty() {
                 out.push(' ');
                 prev_space = true;
@@ -79,6 +92,15 @@ pub fn normalize_label(s: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// True when more than one visible OCR box normalizes identically to `query`.
+pub fn has_duplicate_normalized_label(query: &str, boxes: &[OcrBox]) -> bool {
+    let q = normalize_label(query);
+    if q.is_empty() {
+        return false;
+    }
+    boxes.iter().filter(|b| normalize_label(&b.text) == q).count() > 1
 }
 
 /// True when `a` and `b` are within Levenshtein edit distance 1 (insert, delete, or substitute).
@@ -332,7 +354,14 @@ pub fn boxes_to_marks(boxes: &[OcrBox], max_marks: usize) -> Vec<OcrMark> {
 }
 
 /// Run OCR on PNG bytes using `RDMCP_OCR_CMD` (if set) or system `tesseract`.
+/// Enforces bounded concurrency and returns HTTP 503 immediately when overloaded.
 pub async fn run_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBox>, ApiError> {
+    let _permit = OCR_CONCURRENCY.try_acquire().map_err(|_| {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "OCR backend busy; retry shortly",
+        )
+    })?;
     let mut cmd = if let Ok(custom) = std::env::var("RDMCP_OCR_CMD") {
         let trimmed = custom.trim();
         if trimmed.is_empty() {
@@ -396,6 +425,7 @@ mod tests {
     #[test]
     fn normalize_and_one_edit_work() {
         assert_eq!(normalize_label("  Sign   In!  "), "sign in");
+        assert_eq!(normalize_label("Save & Exit"), "save and exit");
         assert!(one_edit("submit", "submt"));
         assert!(one_edit("allow", "alow"));
         assert!(one_edit("cancel", "cancal"));

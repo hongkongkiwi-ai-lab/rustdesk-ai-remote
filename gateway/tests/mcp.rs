@@ -12,7 +12,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// The 1x1 PNG the mock answers every screenshot with.
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-const TOOLS: [&str; 19] = [
+const TOOLS: [&str; 21] = [
     "click_mark",
     "click_text",
     "clipboard",
@@ -27,10 +27,12 @@ const TOOLS: [&str; 19] = [
     "reconnect",
     "recording",
     "screenshot",
+    "session_history",
     "session_status",
     "switch_display",
     "system_action",
     "terminal",
+    "wait_for_condition",
     "wait_for_screen_change",
 ];
 const PASSWORD: &str = "pw-mcp-secret";

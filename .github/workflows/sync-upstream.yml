@@ -1,0 +1,91 @@
+name: Sync Upstream (spele1100/rustdesk-ai-remote)
+
+on:
+  schedule:
+    # Weekly check every Monday at 03:00 UTC
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream repository to sync from"
+        required: false
+        default: "spele1100/rustdesk-ai-remote"
+      upstream_branch:
+        description: "Upstream branch"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream and check for new commits
+        id: check
+        env:
+          UPSTREAM_REPO: ${{ github.event.inputs.upstream_repo || 'spele1100/rustdesk-ai-remote' }}
+          UPSTREAM_BRANCH: ${{ github.event.inputs.upstream_branch || 'main' }}
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}"
+          AHEAD=$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")
+          echo "ahead=${AHEAD}" >> "$GITHUB_OUTPUT"
+          echo "Upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} is ${AHEAD} commit(s) ahead of main."
+          if [ "${AHEAD}" -gt 0 ]; then
+            {
+              echo "### Upstream commits to sync (${AHEAD})"
+              echo ""
+              git log --oneline "HEAD..upstream/${UPSTREAM_BRANCH}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Create or update upstream sync pull request
+        if: steps.check.outputs.ahead != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: ${{ github.event.inputs.upstream_repo || 'spele1100/rustdesk-ai-remote' }}
+          UPSTREAM_BRANCH: ${{ github.event.inputs.upstream_branch || 'main' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="sync/upstream-${UPSTREAM_BRANCH}"
+          git checkout -B "${BRANCH}" main
+
+          if git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+            git push --force-with-lease origin "${BRANCH}"
+            COMMITS=$(git log --oneline "main..upstream/${UPSTREAM_BRANCH}" | head -n 30)
+            BODY=$(printf "Automated upstream sync from \`%s@%s\`.\n\n### Commits\n\`\`\`\n%s\n\`\`\`\n" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${COMMITS}")
+            if gh pr view "${BRANCH}" >/dev/null 2>&1; then
+              gh pr edit "${BRANCH}" --body "${BODY}"
+            else
+              gh pr create \
+                --base main \
+                --head "${BRANCH}" \
+                --title "Sync upstream (${UPSTREAM_REPO}@${UPSTREAM_BRANCH})" \
+                --body "${BODY}"
+            fi
+          else
+            git merge --abort || true
+            {
+              echo "### Merge conflicts detected"
+              echo ""
+              echo "Automatic merge of \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` into \`main\` has conflicts."
+              echo "Sync locally with:"
+              echo '```bash'
+              echo "git fetch upstream && git checkout -b ${BRANCH} && git merge upstream/${UPSTREAM_BRANCH}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

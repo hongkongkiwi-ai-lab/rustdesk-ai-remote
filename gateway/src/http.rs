@@ -1,12 +1,15 @@
-//! HTTP server: bearer-token / per-agent auth, REST control API, `/healthz`,
-//! and optional Streamable HTTP MCP transport mounted at `--mcp-path` (default `/mcp`).
+//! HTTP server: bearer-token / per-agent / RustDesk-API auth, REST control API,
+//! `/healthz`, `/metrics` (Prometheus), `/events` (SSE), and optional Streamable HTTP MCP.
 
+use std::convert::Infallible;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Extension, Path, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,11 +18,14 @@ use rmcp::transport::streamable_http_server::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt as _;
+use zeroize::Zeroizing;
 
 use crate::error::ApiError;
 use crate::image_util::ScreenshotOptions;
-use crate::manager::{CreateBody, FileTransferRequest, Manager};
-use crate::policy::{AgentIdentity, PolicyRegistry};
+use crate::manager::{CreateBody, FileTransferRequest, Manager, SystemActionRequest, TerminalRequest};
+use crate::policy::AgentIdentity;
 
 /// Command types accepted by `POST /sessions/{id}/input`.
 pub const INPUT_TYPES: &[&str] = &[
@@ -49,8 +55,6 @@ pub(crate) const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn router(manager: Arc<Manager>) -> Router {
     let cfg = manager.config().clone();
-    let policy = manager.policy().clone();
-
     let mut protected = Router::new();
 
     if cfg.serve_rest_api() {
@@ -60,18 +64,26 @@ pub fn router(manager: Arc<Manager>) -> Router {
             .route("/sessions/{id}/screenshot", post(screenshot))
             .route("/sessions/{id}/input", post(input))
             .route("/sessions/{id}/reconnect", post(reconnect))
+            .route("/sessions/{id}/display", post(switch_display))
             .route("/sessions/{id}/clipboard", get(clipboard_get).post(clipboard_set))
             .route("/sessions/{id}/files", post(file_transfer))
+            .route("/sessions/{id}/terminal", post(terminal))
+            .route("/sessions/{id}/system", post(system_action))
+            .route("/sessions/{id}/wait_screen_change", post(wait_screen_change))
             .route("/sessions/{id}/recording", get(recording_status))
             .route("/sessions/{id}/recording/start", post(recording_start))
             .route("/sessions/{id}/recording/stop", post(recording_stop))
             .route("/devices", get(list_devices))
+            .route("/wol", post(wol_endpoint))
+            .route("/events", get(events_sse))
             .route("/kill", post(kill));
+        if !cfg.metrics_public {
+            protected = protected.route("/metrics", get(metrics_endpoint));
+        }
     }
 
     if cfg.serve_mcp_http() {
         let mut mcp_cfg = StreamableHttpServerConfig::default();
-        // Ensure body limit covers max_file_transfer_bytes (base64 expands by 4/3).
         let min_body = cfg.max_file_transfer_bytes.saturating_mul(4) / 3 + 1024 * 1024;
         if min_body > mcp_cfg.max_request_body_bytes {
             mcp_cfg.max_request_body_bytes = min_body;
@@ -81,8 +93,6 @@ pub fn router(manager: Arc<Manager>) -> Router {
         } else if !cfg.allowed_hosts.is_empty() {
             mcp_cfg = mcp_cfg.with_allowed_hosts(cfg.allowed_hosts.clone());
         } else if !cfg.listen.ip().is_loopback() {
-            // Non-loopback bindings (Docker / Apple Containers / VPS) rely on bearer-token auth
-            // and frequently arrive with container or reverse-proxy Host headers.
             mcp_cfg = mcp_cfg.disable_allowed_hosts();
         }
         let mcp_manager = manager.clone();
@@ -95,28 +105,72 @@ pub fn router(manager: Arc<Manager>) -> Router {
     }
 
     let protected = protected
-        .layer(middleware::from_fn_with_state(policy, auth))
-        .with_state(manager);
+        .layer(middleware::from_fn_with_state(manager.clone(), auth))
+        .with_state(manager.clone());
 
-    Router::new()
-        .route("/healthz", get(healthz))
-        .merge(protected)
+    let mut public = Router::new().route("/healthz", get(healthz));
+    if cfg.metrics_public {
+        public = public.route("/metrics", get(metrics_endpoint));
+    }
+    public.with_state(manager).merge(protected)
 }
 
 async fn healthz() -> Json<Value> {
     Json(json!({ "status": "ok", "version": crate::VERSION }))
 }
 
-/// Every protected request must carry `Authorization: Bearer <token>` matching either the master
-/// `RDAI_TOKEN` (Admin) or a configured `[[agents]]` token.
-async fn auth(State(policy): State<PolicyRegistry>, mut req: Request, next: Next) -> Response {
+async fn metrics_endpoint(State(m): State<Arc<Manager>>) -> impl IntoResponse {
+    let active = m.active_session_count().await;
+    let body = m.telemetry().render_prometheus(active);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+}
+
+async fn events_sse(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = m.telemetry().subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(move |item| {
+        let ev = item.ok()?;
+        if actor.can_access_session(ev.owner_agent.as_deref()).is_err() {
+            return None;
+        }
+        let data = serde_json::to_string(&ev).ok()?;
+        Some(Ok(Event::default().event(ev.kind).data(data)))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Every protected request must carry `Authorization: Bearer <token>` matching either static
+/// `RDAI_TOKEN` / `[[agents]]` or (when configured) `--rustdesk-api-url` `/api/currentUser`.
+async fn auth(State(manager): State<Arc<Manager>>, mut req: Request, next: Next) -> Response {
     let given = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    let Some(identity) = given.and_then(|g| policy.authenticate(g)) else {
+    let mut identity = given.and_then(|g| manager.policy().authenticate(g));
+    if identity.is_none() {
+        if let (Some(tok), Some(api)) = (given.filter(|s| !s.is_empty()), manager.rustdesk_api()) {
+            if let Some(user) = api.authenticate(tok).await {
+                identity = Some(AgentIdentity::RustDeskUser {
+                    username: user.username,
+                    access_token: Arc::new(Zeroizing::new(tok.to_string())),
+                    is_admin: user.is_admin,
+                });
+            }
+        }
+    }
+    let Some(identity) = identity else {
+        manager
+            .telemetry()
+            .auth_failures_total
+            .fetch_add(1, Ordering::Relaxed);
         return ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
     };
     req.extensions_mut().insert(identity);
@@ -141,7 +195,7 @@ async fn list_devices(
     State(m): State<Arc<Manager>>,
     Extension(actor): Extension<AgentIdentity>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(m.list_devices_for(&actor)?))
+    Ok(Json(m.list_devices_for(&actor).await?))
 }
 
 async fn status(
@@ -168,7 +222,23 @@ async fn reconnect(
     Ok(Json(m.reconnect_for(&id, &actor, Instant::now()).await?))
 }
 
-/// Legacy helper kept for unit tests and compatibility.
+#[derive(Deserialize)]
+struct DisplayBody {
+    display: i32,
+}
+
+async fn switch_display(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    body: Result<Json<DisplayBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|e| ApiError::bad_request(format!("invalid JSON body: {}", e.body_text())))?;
+    Ok(Json(
+        m.switch_display_for(&id, body.display, &actor, Instant::now()).await?,
+    ))
+}
+
 #[cfg(test)]
 pub(crate) fn screenshot_command(body: &Value) -> Result<Value, ApiError> {
     let opts = ScreenshotOptions::from_json(body)?;
@@ -233,7 +303,10 @@ async fn clipboard_get(
 
 #[derive(Deserialize)]
 struct ClipboardSetBody {
-    text: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    image_base64: Option<String>,
 }
 
 async fn clipboard_set(
@@ -243,7 +316,10 @@ async fn clipboard_set(
     body: Result<Json<ClipboardSetBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(body) = body.map_err(|e| ApiError::bad_request(format!("invalid JSON body: {}", e.body_text())))?;
-    Ok(Json(m.clipboard_set_for(&id, &body.text, &actor, Instant::now()).await?))
+    Ok(Json(
+        m.clipboard_set_for(&id, body.text.as_deref(), body.image_base64.as_deref(), &actor, Instant::now())
+            .await?,
+    ))
 }
 
 async fn file_transfer(
@@ -254,6 +330,70 @@ async fn file_transfer(
 ) -> Result<Json<Value>, ApiError> {
     let Json(body) = body.map_err(|e| ApiError::bad_request(format!("invalid JSON body: {}", e.body_text())))?;
     Ok(Json(m.file_transfer_for(&id, body, &actor, Instant::now()).await?))
+}
+
+async fn terminal(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    body: Result<Json<TerminalRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|e| ApiError::bad_request(format!("invalid JSON body: {}", e.body_text())))?;
+    Ok(Json(m.terminal_for(&id, body, &actor, Instant::now()).await?))
+}
+
+async fn system_action(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    body: Result<Json<SystemActionRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|e| ApiError::bad_request(format!("invalid JSON body: {}", e.body_text())))?;
+    Ok(Json(
+        m.system_action_for(Some(&id), body, &actor, Instant::now()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct WolBody {
+    mac: String,
+    #[serde(default)]
+    broadcast: Option<String>,
+}
+
+async fn wol_endpoint(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    body: Result<Json<WolBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|e| ApiError::bad_request(format!("invalid JSON body: {}", e.body_text())))?;
+    let req = SystemActionRequest {
+        action: "wol".into(),
+        mac: Some(body.mac),
+        broadcast: body.broadcast,
+    };
+    Ok(Json(m.system_action_for(None, req, &actor, Instant::now()).await?))
+}
+
+async fn wait_screen_change(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let v: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))?
+    };
+    let timeout_s = v.get("timeout_s").and_then(Value::as_u64).unwrap_or(10);
+    let poll_ms = v.get("poll_ms").and_then(Value::as_u64).unwrap_or(300);
+    let min_diff = v.get("min_diff_percent").and_then(Value::as_f64).unwrap_or(0.5);
+    let opts = ScreenshotOptions::from_json(&v)?;
+    Ok(Json(
+        m.wait_for_screen_change_for(&id, timeout_s, poll_ms, min_diff, opts, &actor, Instant::now())
+            .await?,
+    ))
 }
 
 async fn recording_status(
@@ -268,8 +408,16 @@ async fn recording_start(
     State(m): State<Arc<Manager>>,
     Extension(actor): Extension<AgentIdentity>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(m.start_recording_for(&id, &actor).await?))
+    let interval_ms = if body.is_empty() {
+        None
+    } else {
+        let v: Value =
+            serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))?;
+        v.get("interval_ms").and_then(Value::as_u64)
+    };
+    Ok(Json(m.start_recording_for(&id, interval_ms, &actor).await?))
 }
 
 async fn recording_stop(

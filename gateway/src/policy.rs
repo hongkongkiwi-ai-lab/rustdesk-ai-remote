@@ -6,10 +6,14 @@
 //! device allowlist globs, capability flags, session ownership isolation, and concurrency cap.
 //! Stdio `--mcp` can also bind to a named agent via `--agent <name>`.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::devices::Device;
 use crate::error::ApiError;
@@ -42,12 +46,27 @@ pub struct AgentConfig {
     /// Whether this agent may list/download/upload/delete remote files.
     #[serde(default)]
     pub allow_file_transfer: bool,
+    /// Whether this agent may use native remote terminal/PTY (`ConnType::TERMINAL`).
+    #[serde(default)]
+    pub allow_terminal: bool,
+    /// Whether this agent may invoke system/power actions (`lock_screen`, `ctrl_alt_del`, `restart`, `wol`).
+    #[serde(default)]
+    pub allow_system_actions: bool,
     /// Whether `kill_all` closes sessions owned by other agents (false = own sessions only).
     #[serde(default)]
     pub allow_kill_all: bool,
     /// Maximum concurrent non-disconnected sessions owned by this agent.
     #[serde(default)]
     pub max_sessions: Option<usize>,
+    /// Maximum input commands per 60-second sliding window (rate limit).
+    #[serde(default)]
+    pub max_inputs_per_minute: Option<u32>,
+    /// Hotkey combinations blocked for this agent, e.g. `["ctrl+alt+delete", "alt+f4"]`.
+    #[serde(default)]
+    pub blocked_hotkeys: Vec<String>,
+    /// Optional HTTP webhook URL polled before executing sensitive actions (terminal, system_action, file_transfer).
+    #[serde(default)]
+    pub approval_webhook: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -63,8 +82,13 @@ pub struct AgentPolicy {
     pub allow_input: bool,
     pub allow_clipboard: bool,
     pub allow_file_transfer: bool,
+    pub allow_terminal: bool,
+    pub allow_system_actions: bool,
     pub allow_kill_all: bool,
     pub max_sessions: Option<usize>,
+    pub max_inputs_per_minute: Option<u32>,
+    pub blocked_hotkeys: Vec<String>,
+    pub approval_webhook: Option<String>,
 }
 
 impl AgentPolicy {
@@ -74,12 +98,30 @@ impl AgentPolicy {
 }
 
 /// Resolved caller identity attached to every HTTP / Streamable-HTTP MCP / stdio MCP call.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum AgentIdentity {
     /// Master token or unrestricted stdio mode: full access.
     Admin,
     /// Restricted agent bound to an [`AgentPolicy`].
     Agent(Arc<AgentPolicy>),
+    /// Authenticated via RustDesk Server Pro / `rustdesk-api` `/api/currentUser`.
+    RustDeskUser {
+        username: String,
+        access_token: Arc<Zeroizing<String>>,
+        is_admin: bool,
+    },
+}
+
+impl std::fmt::Debug for AgentIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Admin => write!(f, "Admin"),
+            Self::Agent(p) => write!(f, "Agent({})", p.name),
+            Self::RustDeskUser { username, is_admin, .. } => {
+                write!(f, "RustDeskUser({username}, admin={is_admin})")
+            }
+        }
+    }
 }
 
 impl AgentIdentity {
@@ -87,16 +129,28 @@ impl AgentIdentity {
         match self {
             AgentIdentity::Admin => None,
             AgentIdentity::Agent(p) => Some(&p.name),
+            AgentIdentity::RustDeskUser { username, .. } => Some(username.as_str()),
+        }
+    }
+
+    pub fn rustdesk_access_token(&self) -> Option<&str> {
+        match self {
+            AgentIdentity::RustDeskUser { access_token, .. } => Some(access_token.as_str()),
+            _ => None,
         }
     }
 
     pub fn is_admin(&self) -> bool {
-        matches!(self, AgentIdentity::Admin)
+        match self {
+            AgentIdentity::Admin => true,
+            AgentIdentity::RustDeskUser { is_admin, .. } => *is_admin,
+            AgentIdentity::Agent(_) => false,
+        }
     }
 
     pub fn can_access_device(&self, device_name: &str) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
             AgentIdentity::Agent(p) if p.matches_device(device_name) => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to access device '{device_name}'",
@@ -107,7 +161,7 @@ impl AgentIdentity {
 
     pub fn can_ad_hoc(&self) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
             AgentIdentity::Agent(p) if p.allow_ad_hoc => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to open ad-hoc target_id sessions (use a permitted device name)",
@@ -118,7 +172,7 @@ impl AgentIdentity {
 
     pub fn can_input(&self) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
             AgentIdentity::Agent(p) if p.allow_input => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is read-only (input commands are not permitted)",
@@ -129,7 +183,7 @@ impl AgentIdentity {
 
     pub fn can_clipboard(&self) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
             AgentIdentity::Agent(p) if p.allow_clipboard => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to access clipboard",
@@ -140,7 +194,7 @@ impl AgentIdentity {
 
     pub fn can_file_transfer(&self) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
             AgentIdentity::Agent(p) if p.allow_file_transfer => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to transfer files",
@@ -149,9 +203,72 @@ impl AgentIdentity {
         }
     }
 
+    pub fn can_terminal(&self) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
+            AgentIdentity::Agent(p) if p.allow_terminal => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' is not permitted to use remote terminal",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn can_system_actions(&self) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
+            AgentIdentity::Agent(p) if p.allow_system_actions => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' is not permitted to invoke system actions",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn check_input_guardrails(&self, command: &Value) -> Result<(), ApiError> {
+        self.can_input()?;
+        let AgentIdentity::Agent(p) = self else {
+            return Ok(());
+        };
+        if p.blocked_hotkeys.is_empty() {
+            return Ok(());
+        }
+        if let Some(combo) = extract_hotkey_combo(command) {
+            for blocked in &p.blocked_hotkeys {
+                if normalize_combo(blocked) == combo {
+                    return Err(ApiError::forbidden(format!(
+                        "hotkey '{blocked}' is blocked by agent '{}' policy",
+                        p.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn max_inputs_per_minute(&self) -> Option<u32> {
+        match self {
+            AgentIdentity::Agent(p) => p.max_inputs_per_minute,
+            _ => None,
+        }
+    }
+
+    pub fn approval_webhook<'a>(&'a self, global_webhook: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            AgentIdentity::Agent(p) => p.approval_webhook.as_deref().or(global_webhook),
+            AgentIdentity::RustDeskUser { .. } => global_webhook,
+            AgentIdentity::Admin => None,
+        }
+    }
+
     pub fn can_access_session(&self, owner: Option<&str>) -> Result<(), ApiError> {
         match self {
             AgentIdentity::Admin => Ok(()),
+            AgentIdentity::RustDeskUser { is_admin: true, .. } => Ok(()),
+            AgentIdentity::RustDeskUser { username, .. } if owner == Some(username.as_str()) => Ok(()),
+            AgentIdentity::RustDeskUser { username, .. } => Err(ApiError::forbidden(format!(
+                "user '{username}' does not own this session"
+            ))),
             AgentIdentity::Agent(p) if owner == Some(p.name.as_str()) => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' does not own this session",
@@ -163,6 +280,7 @@ impl AgentIdentity {
     pub fn can_kill_all_global(&self) -> bool {
         match self {
             AgentIdentity::Admin => true,
+            AgentIdentity::RustDeskUser { is_admin, .. } => *is_admin,
             AgentIdentity::Agent(p) => p.allow_kill_all,
         }
     }
@@ -183,9 +301,128 @@ impl AgentIdentity {
 
     pub fn filter_devices<'a>(&self, devices: &'a [Device]) -> Vec<&'a Device> {
         match self {
-            AgentIdentity::Admin => devices.iter().collect(),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => devices.iter().collect(),
             AgentIdentity::Agent(p) => devices.iter().filter(|d| p.matches_device(&d.name)).collect(),
         }
+    }
+}
+
+/// Sliding 60-second per-agent input rate limiter.
+#[derive(Default)]
+pub struct InputRateLimiter {
+    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl InputRateLimiter {
+    pub fn check(&self, actor: &AgentIdentity, now: Instant) -> Result<(), ApiError> {
+        let Some(limit) = actor.max_inputs_per_minute() else {
+            return Ok(());
+        };
+        let key = actor.agent_name().unwrap_or("admin");
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let mut map = self.windows.lock().unwrap();
+        let q = map.entry(key.to_string()).or_default();
+        while q.front().is_some_and(|&t| t < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= limit as usize {
+            return Err(ApiError::too_many_requests(format!(
+                "agent '{key}' exceeded max_inputs_per_minute ({limit})"
+            )));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+}
+
+/// Call an approval webhook before allowing a sensitive action (`{"approved": true}` required).
+pub async fn check_approval_webhook(
+    webhook_url: &str,
+    actor: &AgentIdentity,
+    action: &str,
+    detail: Value,
+) -> Result<(), ApiError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| ApiError::internal(format!("approval client error: {e}")))?;
+    let payload = json!({
+        "agent": actor.agent_name().unwrap_or("admin"),
+        "action": action,
+        "detail": detail,
+    });
+    let resp = client
+        .post(webhook_url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| ApiError::forbidden(format!("approval webhook unreachable: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::forbidden(format!(
+            "action '{action}' denied by approval webhook (HTTP {})",
+            resp.status()
+        )));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| ApiError::forbidden("approval webhook returned invalid JSON"))?;
+    if body.get("approved").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        let reason = body
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("not approved");
+        Err(ApiError::forbidden(format!("action '{action}' denied: {reason}")))
+    }
+}
+
+fn normalize_key_token(s: &str) -> String {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "control" | "rctrl" | "rcontrol" => "ctrl".into(),
+        "menu" | "ralt" => "alt".into(),
+        "rshift" => "shift".into(),
+        "super" | "cmd" | "command" | "win" | "rwin" => "meta".into(),
+        "del" => "delete".into(),
+        "esc" => "escape".into(),
+        "return" => "enter".into(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_combo(combo: &str) -> String {
+    let mut parts: Vec<String> = combo
+        .split('+')
+        .map(normalize_key_token)
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts.join("+")
+}
+
+fn extract_hotkey_combo(command: &Value) -> Option<String> {
+    let obj = command.as_object()?;
+    let kind = obj.get("type")?.as_str()?;
+    match kind {
+        "hotkey" => {
+            let key = obj.get("key")?.as_str()?;
+            let mut parts: Vec<String> = obj
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(normalize_key_token).collect())
+                .unwrap_or_default();
+            parts.push(normalize_key_token(key));
+            parts.sort();
+            parts.dedup();
+            Some(parts.join("+"))
+        }
+        "key" | "keydown" | "keypress" => {
+            let key = obj.get("key")?.as_str()?;
+            Some(normalize_key_token(key))
+        }
+        _ => None,
     }
 }
 
@@ -241,8 +478,13 @@ impl PolicyRegistry {
                     allow_input: c.allow_input,
                     allow_clipboard: c.allow_clipboard,
                     allow_file_transfer: c.allow_file_transfer,
+                    allow_terminal: c.allow_terminal,
+                    allow_system_actions: c.allow_system_actions,
                     allow_kill_all: c.allow_kill_all,
                     max_sessions: c.max_sessions,
+                    max_inputs_per_minute: c.max_inputs_per_minute,
+                    blocked_hotkeys: c.blocked_hotkeys.clone(),
+                    approval_webhook: c.approval_webhook.clone(),
                 }),
                 token_hash,
             });
@@ -385,8 +627,13 @@ mod tests {
                 allow_input: true,
                 allow_clipboard: true,
                 allow_file_transfer: false,
+                allow_terminal: false,
+                allow_system_actions: false,
                 allow_kill_all: false,
                 max_sessions: Some(2),
+                max_inputs_per_minute: Some(2),
+                blocked_hotkeys: vec!["ctrl+alt+delete".into(), "alt+f4".into()],
+                approval_webhook: None,
             },
             AgentConfig {
                 name: "observer".into(),
@@ -397,8 +644,13 @@ mod tests {
                 allow_input: false,
                 allow_clipboard: false,
                 allow_file_transfer: false,
+                allow_terminal: false,
+                allow_system_actions: false,
                 allow_kill_all: false,
                 max_sessions: Some(1),
+                max_inputs_per_minute: None,
+                blocked_hotkeys: vec![],
+                approval_webhook: None,
             },
         ];
         let reg = PolicyRegistry::build("master-token", &cfg).unwrap();
@@ -419,6 +671,16 @@ mod tests {
         assert!(qa.can_access_session(None).is_err());
         assert!(qa.check_session_limit(1).is_ok());
         assert!(qa.check_session_limit(2).is_err());
+        assert!(qa.can_terminal().is_err());
+        assert!(qa.can_system_actions().is_err());
+        assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "del", "modifiers": ["ctrl", "alt"]})).is_err());
+        assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "f4", "modifiers": ["alt"]})).is_err());
+        assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "c", "modifiers": ["ctrl"]})).is_ok());
+        let rl = InputRateLimiter::default();
+        let now = Instant::now();
+        assert!(rl.check(&qa, now).is_ok());
+        assert!(rl.check(&qa, now).is_ok());
+        assert!(rl.check(&qa, now).is_err());
 
         let obs = reg.by_name("observer").unwrap();
         assert!(obs.can_access_device("prod-db").is_ok());
@@ -428,25 +690,14 @@ mod tests {
 
     #[test]
     fn duplicate_and_invalid_agent_configs_rejected() {
-        let dup = vec![
-            AgentConfig {
-                name: "a".into(), token_env: None, token_sha256: None, devices: vec![],
-                allow_ad_hoc: false, allow_input: true, allow_clipboard: true,
-                allow_file_transfer: false, allow_kill_all: false, max_sessions: None,
-            },
-            AgentConfig {
-                name: "a".into(), token_env: None, token_sha256: None, devices: vec![],
-                allow_ad_hoc: false, allow_input: true, allow_clipboard: true,
-                allow_file_transfer: false, allow_kill_all: false, max_sessions: None,
-            },
-        ];
-        assert!(PolicyRegistry::build("m", &dup).is_err());
-
-        let bad_hex = vec![AgentConfig {
-            name: "a".into(), token_env: None, token_sha256: Some("short".into()), devices: vec![],
+        let base = |name: &str, sha: Option<&str>| AgentConfig {
+            name: name.into(), token_env: None, token_sha256: sha.map(str::to_string), devices: vec![],
             allow_ad_hoc: false, allow_input: true, allow_clipboard: true,
-            allow_file_transfer: false, allow_kill_all: false, max_sessions: None,
-        }];
-        assert!(PolicyRegistry::build("m", &bad_hex).is_err());
+            allow_file_transfer: false, allow_terminal: false, allow_system_actions: false,
+            allow_kill_all: false, max_sessions: None, max_inputs_per_minute: None,
+            blocked_hotkeys: vec![], approval_webhook: None,
+        };
+        assert!(PolicyRegistry::build("m", &[base("a", None), base("a", None)]).is_err());
+        assert!(PolicyRegistry::build("m", &[base("a", Some("short"))]).is_err());
     }
 }

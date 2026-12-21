@@ -30,10 +30,20 @@ pub fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
 }
 
 /// Send a Wake-on-LAN magic packet via UDP broadcast (default `255.255.255.255:9`).
+/// Strictly validates `broadcast_addr` as an IPv4 `ip:port` on port 7 or 9 (no DNS lookups, no loopback).
 pub fn send_wol(mac_str: &str, broadcast_addr: Option<&str>) -> Result<(), String> {
     let mac = parse_mac(mac_str)?;
     let pkt = magic_packet(mac);
-    let target = broadcast_addr.unwrap_or("255.255.255.255:9");
+    let target_str = broadcast_addr.unwrap_or("255.255.255.255:9");
+    let target: std::net::SocketAddrV4 = target_str
+        .parse()
+        .map_err(|_| format!("invalid WOL broadcast address '{target_str}'; expected IPv4 ip:port (e.g. 255.255.255.255:9)"))?;
+    if !matches!(target.port(), 7 | 9) {
+        return Err(format!("WOL port must be 7 or 9 (got {})", target.port()));
+    }
+    if target.ip().is_loopback() || target.ip().is_unspecified() {
+        return Err(format!("WOL broadcast address '{}' cannot be loopback or unspecified", target.ip()));
+    }
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("WOL bind failed: {e}"))?;
     sock.set_broadcast(true).map_err(|e| format!("WOL set_broadcast failed: {e}"))?;
     sock.send_to(&pkt, target).map_err(|e| format!("WOL send failed: {e}"))?;
@@ -54,5 +64,9 @@ mod tests {
         assert_eq!(&pkt[..6], &[0xFF; 6]);
         assert_eq!(&pkt[6..12], &mac);
         assert_eq!(&pkt[96..102], &mac);
+        // Reject loopback, non-WOL ports, and DNS hostnames.
+        assert!(send_wol("AA:bb:CC:dd:EE:01", Some("127.0.0.1:9")).is_err());
+        assert!(send_wol("AA:bb:CC:dd:EE:01", Some("255.255.255.255:80")).is_err());
+        assert!(send_wol("AA:bb:CC:dd:EE:01", Some("example.com:9")).is_err());
     }
 }

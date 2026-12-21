@@ -200,8 +200,8 @@ impl Mcp {
     }
 
     fn stop(&mut self) {
-        let _ = self.gateway.kill();
-        let _ = self.gateway.wait();
+        let _ = self.gateway.start_kill();
+        let _ = self.gateway.try_wait();
     }
 }
 

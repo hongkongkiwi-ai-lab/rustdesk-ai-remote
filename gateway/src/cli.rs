@@ -25,7 +25,13 @@ pub fn mcp_config_json(exe: &Path, config: Option<&Path>) -> String {
 
 /// The JSON for `--mcp-config --mcp-http`: a Streamable HTTP MCP client config entry.
 pub fn mcp_http_config_json(listen: std::net::SocketAddr, mcp_path: &str) -> String {
-    let url = format!("http://{listen}{mcp_path}");
+    mcp_http_config_json_with_tls(listen, mcp_path, false)
+}
+
+/// Same as [`mcp_http_config_json`] with explicit `https` toggle when TLS is configured.
+pub fn mcp_http_config_json_with_tls(listen: std::net::SocketAddr, mcp_path: &str, tls: bool) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    let url = format!("{scheme}://{listen}{mcp_path}");
     let entry = serde_json::json!({
         "url": url,
         "headers": {
@@ -43,20 +49,24 @@ pub fn mcp_config_for_client(
     client: &str,
     exe: &Path,
     config: Option<&Path>,
-    http: Option<(std::net::SocketAddr, &str)>,
+    http: Option<(std::net::SocketAddr, &str, bool)>,
 ) -> Result<String, String> {
     let args = mcp_config_args(config);
     let exe_str = exe.to_string_lossy();
+    let http_url = |listen: std::net::SocketAddr, path: &str, tls: bool| {
+        let scheme = if tls { "https" } else { "http" };
+        format!("{scheme}://{listen}{path}")
+    };
     match client.trim().to_ascii_lowercase().as_str() {
         "generic" | "" => Ok(match http {
-            Some((listen, path)) => mcp_http_config_json(listen, path),
+            Some((listen, path, tls)) => mcp_http_config_json_with_tls(listen, path, tls),
             None => mcp_config_json(exe, config),
         }),
         "claude" => {
             let entry = match http {
-                Some((listen, path)) => serde_json::json!({
+                Some((listen, path, tls)) => serde_json::json!({
                     "type": "http",
-                    "url": format!("http://{listen}{path}"),
+                    "url": http_url(listen, path, tls),
                     "headers": { "Authorization": "Bearer ${RDAI_TOKEN}" }
                 }),
                 None => serde_json::json!({
@@ -75,15 +85,13 @@ pub fn mcp_config_for_client(
         }
         "gemini" => {
             let entry = match http {
-                Some((listen, path)) => serde_json::json!({
-                    "httpUrl": format!("http://{listen}{path}"),
-                    "headers": { "Authorization": "Bearer ${RDAI_TOKEN}" },
-                    "trust": true
+                Some((listen, path, tls)) => serde_json::json!({
+                    "httpUrl": http_url(listen, path, tls),
+                    "headers": { "Authorization": "Bearer ${RDAI_TOKEN}" }
                 }),
                 None => serde_json::json!({
                     "command": exe_str,
-                    "args": args,
-                    "trust": true
+                    "args": args
                 }),
             };
             Ok(format!(
@@ -96,9 +104,9 @@ pub fn mcp_config_for_client(
         }
         "opencode" => {
             let entry = match http {
-                Some((listen, path)) => serde_json::json!({
+                Some((listen, path, tls)) => serde_json::json!({
                     "type": "remote",
-                    "url": format!("http://{listen}{path}"),
+                    "url": http_url(listen, path, tls),
                     "headers": { "Authorization": "Bearer {env:RDAI_TOKEN}" },
                     "enabled": true
                 }),
@@ -121,9 +129,10 @@ pub fn mcp_config_for_client(
             ))
         }
         "codex" => {
-            if let Some((listen, path)) = http {
+            if let Some((listen, path, tls)) = http {
+                let url = http_url(listen, path, tls);
                 Ok(format!(
-                    "[mcp_servers.{MCP_SERVER_KEY}]\nurl = \"http://{listen}{path}\"\nbearer_token_env_var = \"RDAI_TOKEN\"\n"
+                    "[mcp_servers.{MCP_SERVER_KEY}]\nurl = {url:?}\nbearer_token_env_var = \"RDAI_TOKEN\"\n"
                 ))
             } else {
                 let args_toml = args
@@ -187,7 +196,7 @@ pub fn doctor(cfg: &Config, out: &mut dyn std::io::Write) -> bool {
 
 /// Print the built-in catalog of supported System-1 decision models.
 pub fn list_decision_models(out: &mut dyn std::io::Write) {
-    let _ = writeln!(out, "{:<14} {:<18} {:<36} {}", "PRESET", "SIZE", "HF REPO", "NOTES");
+    let _ = writeln!(out, "{:<14} {:<18} {:<36} NOTES", "PRESET", "SIZE", "HF REPO");
     for m in crate::decision::MODEL_CATALOG {
         let repo = if m.hf_repo.is_empty() { "(cloud API)" } else { m.hf_repo };
         let _ = writeln!(out, "{:<14} {:<18} {:<36} {}", m.id, m.size_hint, repo, m.zero_shot_note);

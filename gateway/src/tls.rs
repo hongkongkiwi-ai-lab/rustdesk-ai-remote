@@ -44,16 +44,37 @@ pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccept
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const TLS_MAX_CONCURRENT_CONNS: usize = 256;
+
 pub async fn serve_tls(listener: TcpListener, app: Router, acceptor: TlsAcceptor) -> Result<(), String> {
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(TLS_MAX_CONCURRENT_CONNS));
     loop {
-        let (stream, _peer) = listener.accept().await.map_err(|e| e.to_string())?;
+        let (stream, _peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(error = %e, "TLS accept error; retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            tracing::warn!("TLS connection limit ({TLS_MAX_CONCURRENT_CONNS}) reached; dropping connection");
+            drop(stream);
+            continue;
+        };
         let acceptor = acceptor.clone();
         let service = app.clone();
         tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(stream).await {
-                Ok(s) => s,
-                Err(e) => {
+            let _permit = permit;
+            let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     tracing::debug!(error = %e, "TLS handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!("TLS handshake timed out");
                     return;
                 }
             };

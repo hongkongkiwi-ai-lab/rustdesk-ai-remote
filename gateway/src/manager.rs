@@ -15,7 +15,7 @@ unsafe extern "C" {
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -77,27 +77,24 @@ const RECONNECT_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Loopback port allocator shared between `Manager` and session supervisors (for reconnects).
 struct PortAllocator {
     ws_ports: (u16, u16),
-    next_ws_port: AtomicU16,
+    next_offset: AtomicU32,
 }
 
 impl PortAllocator {
     fn new(ws_ports: (u16, u16)) -> Self {
         Self {
             ws_ports,
-            next_ws_port: AtomicU16::new(ws_ports.0),
+            next_offset: AtomicU32::new(0),
         }
     }
 
-    /// Pick a free loopback port for a client's WebSocket API.
+    /// Pick a free loopback port for a client's WebSocket API (lock-free, race-free wrap-around).
     fn alloc(&self) -> Option<u16> {
         let (lo, hi) = self.ws_ports;
         let span = (hi - lo) as u32 + 1;
         for _ in 0..span {
-            let mut p = self.next_ws_port.fetch_add(1, Ordering::Relaxed);
-            if p < lo || p > hi {
-                self.next_ws_port.store(lo, Ordering::Relaxed);
-                p = lo;
-            }
+            let offset = self.next_offset.fetch_add(1, Ordering::Relaxed) % span;
+            let p = lo + offset as u16;
             if TcpListener::bind(("127.0.0.1", p)).is_ok() {
                 return Some(p);
             }
@@ -244,9 +241,31 @@ struct SessionFastState {
     last_marks_frame_gen: u64,
     last_grid_dims: Option<(u32, u32)>,
     consecutive_wait_ms: u64,
+    held_modifiers: Vec<String>,
     action_seq: u64,
     action_history: VecDeque<ActionHistoryEntry>,
     full_history: VecDeque<(u64, ActionHistoryEntry)>,
+}
+
+impl SessionFastState {
+    fn reset_for_display_or_reconnect(&mut self) {
+        self.native_dims = None;
+        self.last_shot_dims = None;
+        self.last_shot_sig = None;
+        self.last_frame_gen = 0;
+        self.shot_cache = None;
+        self.last_marks.clear();
+        self.last_marks_frame_gen = 0;
+        self.held_modifiers.clear();
+    }
+
+    fn clear_caches(&mut self) {
+        self.shot_cache = None;
+        self.last_shot_sig = None;
+        self.last_marks.clear();
+        self.held_modifiers.clear();
+        self.full_history.clear();
+    }
 }
 
 const MAX_FULL_HISTORY: usize = 500;
@@ -689,10 +708,12 @@ impl Manager {
         let (tx, rx) = mpsc::channel(32);
         let poll_connecting = Duration::from_millis(self.cfg.poll_connecting_ms.max(50));
         let poll_connected = Duration::from_millis(self.cfg.poll_connected_ms.max(poll_connecting.as_millis() as u64));
+        let fast = Arc::new(std::sync::Mutex::new(SessionFastState::default()));
         tokio::spawn(supervise(
             Owned::Child(child),
             info.clone(),
             recorder.clone(),
+            fast.clone(),
             Some(reconnect_spec),
             ws_port_cell.clone(),
             self.telemetry.clone(),
@@ -703,7 +724,7 @@ impl Manager {
         let session = Arc::new(Session {
             info: info.clone(),
             recorder: recorder.clone(),
-            fast: Arc::new(std::sync::Mutex::new(SessionFastState::default())),
+            fast,
             ws_port: ws_port_cell,
             tx: tx.clone(),
         });
@@ -938,10 +959,12 @@ impl Manager {
         let (tx, rx) = mpsc::channel(32);
         let poll_connecting = Duration::from_millis(self.cfg.poll_connecting_ms.max(50));
         let poll_connected = Duration::from_millis(self.cfg.poll_connected_ms.max(poll_connecting.as_millis() as u64));
+        let fast = Arc::new(std::sync::Mutex::new(SessionFastState::default()));
         tokio::spawn(supervise(
             Owned::Adopted(pid.and_then(AdoptedPid::new)),
             info.clone(),
             recorder.clone(),
+            fast.clone(),
             reconnect_spec,
             ws_port_cell.clone(),
             self.telemetry.clone(),
@@ -963,7 +986,7 @@ impl Manager {
             Arc::new(Session {
                 info,
                 recorder,
-                fast: Arc::new(std::sync::Mutex::new(SessionFastState::default())),
+                fast,
                 ws_port: ws_port_cell,
                 tx,
             }),
@@ -1027,8 +1050,15 @@ impl Manager {
         actor: &AgentIdentity,
         now: Instant,
     ) -> Result<Value, ApiError> {
+        let s = self.get_for(id, actor).await?;
         if action.is_some() {
-            if let Err(e) = actor.check_input_guardrails(&value) {
+            let held = s
+                .fast
+                .lock()
+                .ok()
+                .map(|f| f.held_modifiers.clone())
+                .unwrap_or_default();
+            if let Err(e) = actor.check_input_guardrails_with_held(&value, &held) {
                 self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
                 return Err(e);
             }
@@ -1036,8 +1066,32 @@ impl Manager {
                 self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
                 return Err(e);
             }
+            // Track held modifier keys across separate keydown/keyup/release_all events.
+            if let Ok(mut fast) = s.fast.lock() {
+                match value.get("type").and_then(Value::as_str) {
+                    Some("keydown") => {
+                        if let Some(k) = value.get("key").and_then(Value::as_str) {
+                            let norm = crate::policy::normalize_key_token(k);
+                            if matches!(norm.as_str(), "ctrl" | "alt" | "shift" | "meta")
+                                && !fast.held_modifiers.contains(&norm)
+                            {
+                                fast.held_modifiers.push(norm);
+                            }
+                        }
+                    }
+                    Some("keyup") => {
+                        if let Some(k) = value.get("key").and_then(Value::as_str) {
+                            let norm = crate::policy::normalize_key_token(k);
+                            fast.held_modifiers.retain(|m| m != &norm);
+                        }
+                    }
+                    Some("release_all") => {
+                        fast.held_modifiers.clear();
+                    }
+                    _ => {}
+                }
+            }
         }
-        let s = self.get_for(id, actor).await?;
         {
             let info = s.info.lock().await;
             if info.state != ConnState::Connected || info.expired.is_some() {
@@ -1094,50 +1148,13 @@ impl Manager {
         if opts.quality.is_none() {
             opts.quality = self.cfg.screenshot_quality;
         }
-        let session = self.get(id).await?;
-        let known_gen = {
-            let info = session.info.lock().await;
-            if let Err(e) = actor.can_access_session(info.owner_agent.as_deref()) {
-                self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
-            }
-            if info.state == ConnState::Connected {
-                info.last_status
-                    .as_ref()
-                    .and_then(|s| s.get("frame_gen"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            } else {
-                0
-            }
-        };
-        if let Some(since) = opts.if_changed_since {
-            if known_gen > 0 && known_gen <= since {
-                session.info.lock().await.lease.renew(now);
-                return Ok(json!({
-                    "type": "screenshot",
-                    "unchanged": true,
-                    "frame_gen": known_gen,
-                }));
-            }
-        }
-        if known_gen > 0 {
-            let key = opts.cache_key(known_gen);
-            let cached = session.fast.lock().ok().and_then(|fast| {
-                fast.shot_cache
-                    .as_ref()
-                    .filter(|(k, _)| *k == key)
-                    .map(|(_, v)| v.clone())
-            });
-            if let Some(val) = cached {
-                session.info.lock().await.lease.renew(now);
-                return Ok(val);
-            }
-        }
+        let session = self.get_for(id, actor).await?;
 
+        // Always query headless-client (which caches decoded frames in memory) so we never
+        // serve a stale screenshot cached against an outdated poll_status frame_gen.
         let cmd = opts.to_client_command();
         let raw_reply = self.forward_for(id, cmd, timeout, None, actor, now).await?;
-        let raw_gen = raw_reply.get("frame_gen").and_then(Value::as_u64).unwrap_or(known_gen);
+        let raw_gen = raw_reply.get("frame_gen").and_then(Value::as_u64).unwrap_or(0);
         if let Some(since) = opts.if_changed_since {
             if raw_gen > 0 && raw_gen <= since {
                 return Ok(json!({
@@ -1244,11 +1261,15 @@ impl Manager {
                         }
                     }
                 }
-                if let Some(d) = out_dims {
-                    fast.last_shot_dims = Some(d);
-                }
-                if let Some(s) = sig {
-                    fast.last_shot_sig = Some(s);
+                // Only update full-frame screenshot dims/signature when not cropped so
+                // CoordSpace::Screenshot scaling is never corrupted by crop regions.
+                if opts.crop.is_none() {
+                    if let Some(d) = out_dims {
+                        fast.last_shot_dims = Some(d);
+                    }
+                    if let Some(s) = sig {
+                        fast.last_shot_sig = Some(s);
+                    }
                 }
                 if let Some(native) = marks_native {
                     fast.last_marks = native;
@@ -1288,7 +1309,10 @@ impl Manager {
         if req.commands.is_empty() {
             return Err(ApiError::bad_request("commands must not be empty"));
         }
-        let session = self.get(id).await?;
+        if req.commands.len() > 100 {
+            return Err(ApiError::bad_request("commands batch exceeds maximum of 100 commands"));
+        }
+        let session = self.get_for(id, actor).await?;
         // Optimistic concurrency guard (`if_frame_gen`) and optional 3rd-strike loop circuit-breaker.
         if let Ok(mut fast) = session.fast.lock() {
             if let Some(expected_gen) = req.if_frame_gen {
@@ -1616,8 +1640,9 @@ impl Manager {
         let mut settled_ms: Option<u64> = None;
         let mut settle_outcome = SettleOutcome::None;
         if let Some(max_ms) = req.wait_settle_ms {
+            let capped_ms = max_ms.min(30_000);
             let start = Instant::now();
-            let mut detector = image_util::SettleDetector::with_preset(Duration::from_millis(max_ms), req.settle_preset);
+            let mut detector = image_util::SettleDetector::with_preset(Duration::from_millis(capped_ms), req.settle_preset);
             let poll = Duration::from_millis(80);
             loop {
                 let shot = self
@@ -2214,15 +2239,22 @@ impl Manager {
         if display < 0 {
             return Err(ApiError::bad_request("display index must be >= 0"));
         }
-        self.forward_for(
-            id,
-            json!({"type": "switch_display", "display": display}),
-            Duration::from_secs(5),
-            None,
-            actor,
-            now,
-        )
-        .await
+        let reply = self
+            .forward_for(
+                id,
+                json!({"type": "switch_display", "display": display}),
+                Duration::from_secs(5),
+                None,
+                actor,
+                now,
+            )
+            .await?;
+        if let Ok(s) = self.get(id).await {
+            if let Ok(mut fast) = s.fast.lock() {
+                fast.reset_for_display_or_reconnect();
+            }
+        }
+        Ok(reply)
     }
 
     /// Execute or interact with a native remote terminal (`ConnType::TERMINAL`).
@@ -2237,6 +2269,8 @@ impl Manager {
             self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
+        // Verify session existence & ownership BEFORE invoking safety gate or approval webhook.
+        let _ = self.get_for(id, actor).await?;
         let gate_detail = json!({
             "session_id": id,
             "action": req.action,
@@ -2294,6 +2328,9 @@ impl Manager {
         if let Err(e) = actor.can_system_actions() {
             self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
+        }
+        if let Some(sid) = id {
+            let _ = self.get_for(sid, actor).await?;
         }
         let gate_detail = json!({"session_id": id, "action": req.action});
         let escalated = self
@@ -2354,8 +2391,7 @@ impl Manager {
         now: Instant,
     ) -> Result<Value, ApiError> {
         let session = self.get_for(id, actor).await?;
-        let requested_ms = timeout_s.min(120).saturating_mul(1000);
-        if let Ok(mut fast) = session.fast.lock() {
+        if let Ok(fast) = session.fast.lock() {
             if fast.consecutive_wait_ms >= agent_helpers::MAX_CONSECUTIVE_WAIT_MS {
                 return Err(ApiError::conflict(json!({
                     "error": format!(
@@ -2365,7 +2401,6 @@ impl Manager {
                     "consecutive_wait_cap_s": agent_helpers::MAX_CONSECUTIVE_WAIT_MS / 1000,
                 })));
             }
-            fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(requested_ms);
         }
         let mode = mode.unwrap_or("change");
         let start = Instant::now();
@@ -2389,11 +2424,15 @@ impl Manager {
                 let elapsed = start.elapsed();
                 if detector.observe(elapsed, &sig) {
                     let outcome = detector.outcome(elapsed);
+                    let elapsed_ms = elapsed.as_millis() as u64;
+                    if let Ok(mut fast) = session.fast.lock() {
+                        fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(elapsed_ms);
+                    }
                     return Ok(json!({
                         "changed": outcome == SettleOutcome::Changed,
                         "settled": outcome != SettleOutcome::Timeout,
                         "settle_outcome": outcome,
-                        "elapsed_ms": elapsed.as_millis() as u64,
+                        "elapsed_ms": elapsed_ms,
                         "screenshot": shot,
                     }));
                 }
@@ -2432,9 +2471,13 @@ impl Manager {
                     None => diff >= min_diff_percent || cell_delta >= 24,
                 };
                 if triggered {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    if let Ok(mut fast) = session.fast.lock() {
+                        fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(elapsed_ms);
+                    }
                     return Ok(json!({
                         "changed": true,
-                        "elapsed_ms": start.elapsed().as_millis() as u64,
+                        "elapsed_ms": elapsed_ms,
                         "diff_percent": (diff * 100.0).round() / 100.0,
                         "max_cell_diff": cell_delta,
                         "screenshot": latest,
@@ -2442,9 +2485,13 @@ impl Manager {
                 }
             }
         }
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        if let Ok(mut fast) = session.fast.lock() {
+            fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(elapsed_ms);
+        }
         Ok(json!({
             "changed": false,
-            "elapsed_ms": start.elapsed().as_millis() as u64,
+            "elapsed_ms": elapsed_ms,
             "diff_percent": (last_diff * 100.0).round() / 100.0,
             "max_cell_diff": last_max_cell,
             "screenshot": latest,
@@ -2475,8 +2522,7 @@ impl Manager {
             )
         })?;
         let session = self.get_for(id, actor).await?;
-        let requested_ms = timeout_s.min(120).saturating_mul(1000);
-        if let Ok(mut fast) = session.fast.lock() {
+        if let Ok(fast) = session.fast.lock() {
             if fast.consecutive_wait_ms >= agent_helpers::MAX_CONSECUTIVE_WAIT_MS {
                 return Err(ApiError::conflict(json!({
                     "error": format!(
@@ -2486,7 +2532,6 @@ impl Manager {
                     "consecutive_wait_cap_s": agent_helpers::MAX_CONSECUTIVE_WAIT_MS / 1000,
                 })));
             }
-            fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(requested_ms);
         }
         let start = Instant::now();
         let deadline = start + Duration::from_secs(timeout_s.min(120));
@@ -2547,13 +2592,17 @@ impl Manager {
             self.sleep_while_connected(&session, poll).await?;
         }
 
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        if let Ok(mut fast) = session.fast.lock() {
+            fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(elapsed_ms);
+        }
         let mut out = json!({
             "matched": matched,
             "condition": condition,
             "model": dc.model(),
             "confidence": (last_confidence * 1000.0).round() / 1000.0,
             "polls": polls,
-            "elapsed_ms": start.elapsed().as_millis() as u64,
+            "elapsed_ms": elapsed_ms,
             "ocr_excerpt": last_excerpt,
         });
         if return_screenshot {
@@ -2579,6 +2628,8 @@ impl Manager {
             self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
+        // Verify session existence & ownership BEFORE invoking safety gate or approval webhook.
+        let _ = self.get_for(id, actor).await?;
         let gate_detail = json!({
             "session_id": id,
             "action": req.action,
@@ -2846,7 +2897,10 @@ impl Manager {
 
     async fn terminate(&self, session: &Arc<Session>, reason: &str, expiry: Option<Expiry>) {
         let release_first = {
-            let mut info = session.info.lock().await;
+            if let Ok(mut fast) = session.fast.lock() {
+            fast.clear_caches();
+        }
+        let mut info = session.info.lock().await;
             if let Some(e) = expiry {
                 info.expired = Some(e);
             }
@@ -2889,6 +2943,9 @@ impl Manager {
             owner.as_deref(),
             json!({"reason": reason}),
         );
+        if let Ok(mut fast) = session.fast.lock() {
+            fast.clear_caches();
+        }
         let mut info = session.info.lock().await;
         if let Some(rv) = rec_view {
             info.recording = Some(rv);
@@ -3188,9 +3245,11 @@ fn proc_start_time(pid: u32) -> Option<u64> {
     if line.is_empty() || line.starts_with('Z') {
         return None;
     }
+    // Hash only the `lstart` portion (ignore `state`, which changes between R/S/I/U).
+    let lstart = line.split_once(char::is_whitespace).map(|(_, rest)| rest.trim()).unwrap_or(line);
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    line.hash(&mut hasher);
+    lstart.hash(&mut hasher);
     Some(hasher.finish())
 }
 
@@ -3365,6 +3424,7 @@ async fn supervise(
     mut owned: Owned,
     info: Arc<Mutex<SessionInfo>>,
     recorder: Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    fast: Arc<std::sync::Mutex<SessionFastState>>,
     reconnect_spec: Option<ReconnectSpec>,
     ws_port_cell: Arc<AtomicU16>,
     telemetry: Arc<Telemetry>,
@@ -3404,6 +3464,7 @@ async fn supervise(
                         &ws_port_cell,
                         &info,
                         &recorder,
+                        &fast,
                         reconnect_spec.as_ref().unwrap(),
                         &mut last_snapshot,
                         poll_connecting,
@@ -3460,10 +3521,12 @@ async fn supervise(
                             &ws_port_cell,
                             &info,
                             &recorder,
+                            &fast,
                             spec,
                             &mut last_snapshot,
                             poll_connecting,
                             1,
+                            &mut rx,
                         )
                         .await;
                         if res.is_ok() {
@@ -3479,7 +3542,7 @@ async fn supervise(
                 }
             }
             _ = tokio::time::sleep_until(next_poll), if polling => {
-                poll_status(&mut ws, &info, &recorder, &telemetry, ws_port).await;
+                poll_status(&mut ws, &info, &recorder, &fast, &telemetry, ws_port).await;
                 let (new_state, reason_opt, expired, snap) = {
                     let i = info.lock().await;
                     (
@@ -3510,6 +3573,7 @@ async fn supervise(
                             &ws_port_cell,
                             &info,
                             &recorder,
+                            &fast,
                             reconnect_spec.as_ref().unwrap(),
                             &mut last_snapshot,
                             poll_connecting,
@@ -3554,6 +3618,7 @@ async fn run_auto_reconnect(
     ws_port_cell: &Arc<AtomicU16>,
     info: &Arc<Mutex<SessionInfo>>,
     recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    fast: &Arc<std::sync::Mutex<SessionFastState>>,
     spec: &ReconnectSpec,
     last_snapshot: &mut Option<PeerSnapshot>,
     poll_connecting: Duration,
@@ -3615,14 +3680,17 @@ async fn run_auto_reconnect(
             ws_port_cell,
             info,
             recorder,
+            fast,
             spec,
             last_snapshot,
             poll_connecting,
             attempt,
+            rx,
         )
         .await
         {
             Ok(()) => return true,
+            Err(e) if e == "__terminated__" => return false,
             Err(e) => {
                 warn!(attempt, max = spec.max_attempts, error = %e, "reconnect attempt failed");
                 last_err = e;
@@ -3638,6 +3706,7 @@ async fn run_auto_reconnect(
 }
 
 /// Kill any previous child, spawn a fresh client, wait until `connected`, and verify session state.
+/// Honours `Cmd::Terminate` during verification and always kills/reaps the spawned child on error.
 #[allow(clippy::too_many_arguments)]
 async fn perform_single_reconnect(
     owned: &mut Owned,
@@ -3646,10 +3715,12 @@ async fn perform_single_reconnect(
     ws_port_cell: &Arc<AtomicU16>,
     info: &Arc<Mutex<SessionInfo>>,
     recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    fast: &Arc<std::sync::Mutex<SessionFastState>>,
     spec: &ReconnectSpec,
     last_snapshot: &mut Option<PeerSnapshot>,
     poll_connecting: Duration,
     attempt: u32,
+    rx: &mut mpsc::Receiver<Cmd>,
 ) -> Result<(), String> {
     let old_port = *ws_port;
     let session_id = {
@@ -3664,6 +3735,9 @@ async fn perform_single_reconnect(
     owned.kill();
     owned.wait_gone(TERMINATE_WAIT).await;
     *owned = Owned::None;
+    if let Ok(mut f) = fast.lock() {
+        f.reset_for_display_or_reconnect();
+    }
 
     let (child, new_port) = spec.spawn_fresh(&session_id).await?;
     let new_pid = child.id();
@@ -3687,12 +3761,21 @@ async fn perform_single_reconnect(
     }
 
     let deadline = tokio::time::Instant::now() + RECONNECT_VERIFY_TIMEOUT;
+    let err_cleanup = |owned: &mut Owned, ws: &mut Option<Ws>| {
+        ws.take();
+        owned.kill();
+    };
     loop {
         if tokio::time::Instant::now() >= deadline {
+            err_cleanup(owned, ws);
+            owned.wait_gone(TERMINATE_WAIT).await;
+            *owned = Owned::None;
             return Err("timed out waiting for reconnected client to become connected".into());
         }
         if let Owned::Child(c) = owned {
             if let Ok(Some(status)) = c.try_wait() {
+                ws.take();
+                *owned = Owned::None;
                 return Err(format!("reconnected client exited early ({status})"));
             }
         }
@@ -3702,6 +3785,9 @@ async fn perform_single_reconnect(
                 Some(ConnState::Connected) => {
                     let got_target = v.get("target_id").and_then(Value::as_str).unwrap_or_default();
                     if got_target != spec.target_id {
+                        err_cleanup(owned, ws);
+                        owned.wait_gone(TERMINATE_WAIT).await;
+                        *owned = Owned::None;
                         return Err(format!(
                             "state verification failed: target_id mismatch (expected {}, got {got_target})",
                             spec.target_id
@@ -3757,15 +3843,45 @@ async fn perform_single_reconnect(
                     let reason = v
                         .get("disconnect_reason")
                         .and_then(Value::as_str)
-                        .unwrap_or("client reported disconnected");
-                    return Err(reason.to_string());
+                        .unwrap_or("client reported disconnected")
+                        .to_string();
+                    err_cleanup(owned, ws);
+                    owned.wait_gone(TERMINATE_WAIT).await;
+                    *owned = Owned::None;
+                    return Err(reason);
                 }
                 _ => {
                     info.lock().await.last_status = Some(v);
                 }
             }
         }
-        tokio::time::sleep(poll_connecting).await;
+        tokio::select! {
+            _ = tokio::time::sleep(poll_connecting) => {}
+            cmd = rx.recv() => {
+                match cmd {
+                    None => {
+                        err_cleanup(owned, ws);
+                        owned.wait_gone(TERMINATE_WAIT).await;
+                        *owned = Owned::None;
+                        return Err("__terminated__".into());
+                    }
+                    Some(Cmd::Terminate { reason, reply, .. }) => {
+                        err_cleanup(owned, ws);
+                        owned.wait_gone(TERMINATE_WAIT).await;
+                        *owned = Owned::None;
+                        record_disconnect(&mut *info.lock().await, reason);
+                        let _ = reply.send(());
+                        return Err("__terminated__".into());
+                    }
+                    Some(Cmd::Request { reply, .. }) => {
+                        let _ = reply.send(Err(ClientError::Transport("session is reconnecting".into())));
+                    }
+                    Some(Cmd::Reconnect { reply }) => {
+                        let _ = reply.send(Err("reconnect already in progress".into()));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3794,11 +3910,21 @@ async fn poll_status(
     ws: &mut Option<Ws>,
     info: &Mutex<SessionInfo>,
     recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    fast: &Arc<std::sync::Mutex<SessionFastState>>,
     telemetry: &Telemetry,
     ws_port: u16,
 ) {
     match do_request(ws, info, ws_port, &json!({"type": "status"}), STATUS_TIMEOUT).await {
         Ok(v) => {
+            if let Some(fg) = v.get("frame_gen").and_then(Value::as_u64) {
+                if fg > 0 {
+                    if let Ok(mut f) = fast.lock() {
+                        if fg > f.last_frame_gen {
+                            f.last_frame_gen = fg;
+                        }
+                    }
+                }
+            }
             let mut i = info.lock().await;
             i.status_error = None;
             apply_status(&mut i, recorder, telemetry, v);

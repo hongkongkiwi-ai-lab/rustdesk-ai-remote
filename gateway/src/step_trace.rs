@@ -162,6 +162,10 @@ fn open_private_append(path: &Path) -> std::io::Result<fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        opts.custom_flags(0x0100);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o400000);
     }
     opts.open(path)
 }

@@ -61,6 +61,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
     let mut protected = Router::new();
 
     if cfg.serve_rest_api() {
+        let upload_limit = cfg.max_file_transfer_bytes.saturating_mul(4) / 3 + 1024 * 1024;
         protected = protected
             .route("/sessions", post(create).get(list))
             .route("/sessions/{id}", get(status).delete(delete_session))
@@ -73,8 +74,16 @@ pub fn router(manager: Arc<Manager>) -> Router {
             .route("/sessions/{id}/input/batch", post(input))
             .route("/sessions/{id}/reconnect", post(reconnect))
             .route("/sessions/{id}/display", post(switch_display))
-            .route("/sessions/{id}/clipboard", get(clipboard_get).post(clipboard_set))
-            .route("/sessions/{id}/files", post(file_transfer))
+            .route(
+                "/sessions/{id}/clipboard",
+                get(clipboard_get)
+                    .post(clipboard_set)
+                    .layer(axum::extract::DefaultBodyLimit::max(upload_limit)),
+            )
+            .route(
+                "/sessions/{id}/files",
+                post(file_transfer).layer(axum::extract::DefaultBodyLimit::max(upload_limit)),
+            )
             .route("/sessions/{id}/terminal", post(terminal))
             .route("/sessions/{id}/system", post(system_action))
             .route("/sessions/{id}/wait_screen_change", post(wait_screen_change))
@@ -136,6 +145,12 @@ async fn security_headers_and_origin(
 ) -> Response {
     let cfg = manager.config();
     if cfg.listen.ip().is_loopback() && !cfg.allowed_hosts.iter().any(|h| h == "*") {
+        if let Some(host_hdr) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+            if !is_allowed_loopback_host(host_hdr, &cfg.allowed_hosts) {
+                return ApiError::forbidden("disallowed Host header on loopback listener")
+                    .into_response();
+            }
+        }
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
             if !is_allowed_loopback_origin(origin, &cfg.allowed_hosts) {
                 return ApiError::forbidden("cross-origin browser request rejected on loopback listener")
@@ -160,21 +175,57 @@ async fn security_headers_and_origin(
     resp
 }
 
-fn is_allowed_loopback_origin(origin: &str, allowed_hosts: &[String]) -> bool {
-    let rest = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .unwrap_or("");
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(h) = host_port.strip_prefix('[') {
-        h.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+fn is_allowed_loopback_host(host_header: &str, allowed_hosts: &[String]) -> bool {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') || trimmed.contains('\\') {
+        return false;
+    }
+    let url = match reqwest::Url::parse(&format!("http://{trimmed}")) {
+        Ok(u) => u,
+        Err(_) => return false,
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    if !url.username().is_empty() || url.password().is_some() || url.path() != "/" || url.query().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(host_unbracketed, "localhost" | "127.0.0.1" | "::1")
         || allowed_hosts
             .iter()
-            .any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(host_port))
+            .any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(host_unbracketed) || a.eq_ignore_ascii_case(trimmed))
+}
+
+fn is_allowed_loopback_origin(origin: &str, allowed_hosts: &[String]) -> bool {
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let host_port = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    matches!(host_unbracketed, "localhost" | "127.0.0.1" | "::1")
+        || allowed_hosts.iter().any(|a| {
+            a.eq_ignore_ascii_case(host)
+                || a.eq_ignore_ascii_case(host_unbracketed)
+                || a.eq_ignore_ascii_case(&host_port)
+        })
 }
 
 async fn healthz() -> Json<Value> {
@@ -837,5 +888,20 @@ mod tests {
         assert_eq!(ConnState::from_client("awaiting_accept").unwrap().as_str(), "awaiting_accept");
         assert_eq!(ConnState::from_client("reconnecting").unwrap().as_str(), "reconnecting");
         assert!(ConnState::from_client("paused").is_none());
+    }
+
+    #[test]
+    fn loopback_origin_and_host_reject_spoofing() {
+        assert!(is_allowed_loopback_origin("http://localhost:3000", &[]));
+        assert!(is_allowed_loopback_origin("http://127.0.0.1:8090", &[]));
+        assert!(is_allowed_loopback_origin("http://[::1]:8090", &[]));
+        assert!(!is_allowed_loopback_origin("http://localhost:80@evil.com", &[]));
+        assert!(!is_allowed_loopback_origin("http://[::1]evil.com", &[]));
+        assert!(!is_allowed_loopback_origin("https://evil.com", &[]));
+        assert!(!is_allowed_loopback_origin("http://localhost/path", &[]));
+        assert!(is_allowed_loopback_host("127.0.0.1:8090", &[]));
+        assert!(is_allowed_loopback_host("localhost:8090", &[]));
+        assert!(!is_allowed_loopback_host("evil.com:8090", &[]));
+        assert!(!is_allowed_loopback_host("localhost@evil.com", &[]));
     }
 }

@@ -649,6 +649,8 @@ pub enum SafetyVerdict {
     Deny,
 }
 
+type OcrMatchCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], Option<(usize, f64)>>>>;
+
 /// Reusable async HTTP client for System-1 decision model calls.
 #[derive(Clone, Debug)]
 pub struct DecisionClient {
@@ -658,7 +660,7 @@ pub struct DecisionClient {
     protocol: WireProtocol,
     model: String,
     api_key: Option<Zeroizing<String>>,
-    ocr_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], Option<(usize, f64)>>>>,
+    ocr_cache: OcrMatchCache,
     local_gate: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
@@ -730,24 +732,14 @@ impl DecisionClient {
         });
     }
 
-    /// Verify that a downloaded local model directory exists and contains non-empty config + weights.
+    /// Verify that a downloaded local model directory exists and contains non-empty weights
+    /// (supports both safetensors/config.json repos and GGUF-only repos).
     pub fn verify_local_model_cache(&self) -> Result<(), String> {
         if self.cfg.provider != DecisionProvider::Local {
             return Ok(());
         }
-        let dir = self.cfg.models_dir_path().join(self.cfg.effective_model());
-        let has_config = dir.join("config.json").metadata().map(|m| m.len() > 0).unwrap_or(false);
-        let has_weights = std::fs::read_dir(&dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_weight = name.ends_with(".safetensors") || name.ends_with(".gguf") || name.ends_with(".bin");
-                is_weight && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
-            });
-        if !has_config || !has_weights {
+        let dir = model_local_dir(&self.cfg.models_dir_path(), self.cfg.effective_model())?;
+        if !is_model_present(&dir) {
             return Err(format!(
                 "local decision model '{}' cache at {} is missing or incomplete; run `rd-mcp --download-decision-model {}`",
                 self.cfg.effective_model(),
@@ -881,23 +873,34 @@ impl DecisionClient {
             return Ok(None);
         }
 
-        let mut criteria = BTreeMap::new();
-        let mut key_to_index = BTreeMap::new();
+        // Compute normalized label counts across ALL boxes so duplicates beyond index 32 are caught.
         let mut norm_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut cache_fingerprint = String::with_capacity(clean_query.len() + boxes.len() * 24);
-        cache_fingerprint.push_str(&clean_query);
-        cache_fingerprint.push('\0');
-
+        let mut scored: Vec<(usize, String, f64, usize)> = Vec::with_capacity(boxes.len());
+        let q_norm = crate::ocr::normalize_label(&clean_query);
+        let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
         for (idx, b) in boxes.iter().enumerate() {
-            if key_to_index.len() >= MAX_OCR_CANDIDATES {
-                break;
-            }
             let safe_text = sanitize_prompt_field(&b.text, 80);
             if safe_text.is_empty() {
                 continue;
             }
             let norm = crate::ocr::normalize_label(&safe_text);
-            *norm_counts.entry(norm).or_insert(0) += 1;
+            *norm_counts.entry(norm.clone()).or_insert(0) += 1;
+            // Prioritize fuzzy relevance + multi-word merged labels before capping at MAX_OCR_CANDIDATES.
+            let token_hits = q_tokens.iter().filter(|t| norm.contains(**t)).count();
+            let word_count = norm.split_whitespace().count();
+            let score = (token_hits as f64) * 10.0 + (word_count.min(4) as f64) * 0.5 + (b.confidence as f64) * 0.001;
+            scored.push((idx, safe_text, score, word_count));
+        }
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| b.3.cmp(&a.3)).then_with(|| a.0.cmp(&b.0)));
+
+        let mut criteria = BTreeMap::new();
+        let mut key_to_index = BTreeMap::new();
+        let mut cache_fingerprint = String::with_capacity(clean_query.len() + MAX_OCR_CANDIDATES * 24);
+        cache_fingerprint.push_str(&clean_query);
+        cache_fingerprint.push('\0');
+
+        for (idx, safe_text, _, _) in scored.into_iter().take(MAX_OCR_CANDIDATES) {
+            let b = &boxes[idx];
             cache_fingerprint.push_str(&safe_text);
             cache_fingerprint.push('\x1f');
 

@@ -150,7 +150,10 @@ impl AgentIdentity {
 
     pub fn can_access_device(&self, device_name: &str) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { is_admin: true, .. } => Ok(()),
+            AgentIdentity::RustDeskUser { username, .. } => Err(ApiError::forbidden(format!(
+                "non-admin RustDesk user '{username}' is not permitted to access local gateway device '{device_name}'"
+            ))),
             AgentIdentity::Agent(p) if p.matches_device(device_name) => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to access device '{device_name}'",
@@ -194,7 +197,10 @@ impl AgentIdentity {
 
     pub fn can_file_transfer(&self) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { is_admin: true, .. } => Ok(()),
+            AgentIdentity::RustDeskUser { username, .. } => Err(ApiError::forbidden(format!(
+                "non-admin RustDesk user '{username}' is not permitted to transfer files"
+            ))),
             AgentIdentity::Agent(p) if p.allow_file_transfer => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to transfer files",
@@ -205,7 +211,10 @@ impl AgentIdentity {
 
     pub fn can_terminal(&self) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { is_admin: true, .. } => Ok(()),
+            AgentIdentity::RustDeskUser { username, .. } => Err(ApiError::forbidden(format!(
+                "non-admin RustDesk user '{username}' is not permitted to use remote terminal"
+            ))),
             AgentIdentity::Agent(p) if p.allow_terminal => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to use remote terminal",
@@ -216,7 +225,10 @@ impl AgentIdentity {
 
     pub fn can_system_actions(&self) -> Result<(), ApiError> {
         match self {
-            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => Ok(()),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { is_admin: true, .. } => Ok(()),
+            AgentIdentity::RustDeskUser { username, .. } => Err(ApiError::forbidden(format!(
+                "non-admin RustDesk user '{username}' is not permitted to invoke system actions"
+            ))),
             AgentIdentity::Agent(p) if p.allow_system_actions => Ok(()),
             AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
                 "agent '{}' is not permitted to invoke system actions",
@@ -226,6 +238,14 @@ impl AgentIdentity {
     }
 
     pub fn check_input_guardrails(&self, command: &Value) -> Result<(), ApiError> {
+        self.check_input_guardrails_with_held(command, &[])
+    }
+
+    pub fn check_input_guardrails_with_held(
+        &self,
+        command: &Value,
+        held_modifiers: &[String],
+    ) -> Result<(), ApiError> {
         self.can_input()?;
         let AgentIdentity::Agent(p) = self else {
             return Ok(());
@@ -233,7 +253,15 @@ impl AgentIdentity {
         if p.blocked_hotkeys.is_empty() {
             return Ok(());
         }
-        if let Some(combo_parts) = extract_hotkey_parts(command) {
+        if let Some(mut combo_parts) = extract_hotkey_parts(command) {
+            for m in held_modifiers {
+                let norm = normalize_key_token(m);
+                if !norm.is_empty() && !combo_parts.contains(&norm) {
+                    combo_parts.push(norm);
+                }
+            }
+            combo_parts.sort();
+            combo_parts.dedup();
             for blocked in &p.blocked_hotkeys {
                 let blocked_parts = normalize_combo_parts(blocked);
                 if !blocked_parts.is_empty() && blocked_parts.iter().all(|b| combo_parts.contains(b)) {
@@ -399,11 +427,17 @@ pub async fn check_approval_webhook(
 ) -> Result<(), ApiError> {
     validate_webhook_url(webhook_url)
         .map_err(|e| ApiError::forbidden(format!("invalid approval webhook URL: {e}")))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
+    static WEBHOOK_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    let client = WEBHOOK_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
         .map_err(|e| ApiError::internal(format!("approval client error: {e}")))?;
     let payload = json!({
         "agent": actor.agent_name().unwrap_or("admin"),
@@ -438,12 +472,12 @@ pub async fn check_approval_webhook(
     }
 }
 
-fn normalize_key_token(s: &str) -> String {
+pub(crate) fn normalize_key_token(s: &str) -> String {
     match s.trim().to_ascii_lowercase().as_str() {
-        "control" | "rctrl" | "rcontrol" => "ctrl".into(),
-        "menu" | "ralt" | "opt" | "option" => "alt".into(),
-        "rshift" => "shift".into(),
-        "super" | "cmd" | "command" | "win" | "rwin" => "meta".into(),
+        "control" | "lctrl" | "lcontrol" | "rctrl" | "rcontrol" => "ctrl".into(),
+        "menu" | "lalt" | "ralt" | "opt" | "option" | "roption" => "alt".into(),
+        "lshift" | "rshift" => "shift".into(),
+        "super" | "cmd" | "command" | "win" | "lwin" | "lmeta" | "lcommand" | "rwin" | "rmeta" | "rcommand" => "meta".into(),
         "del" => "delete".into(),
         "esc" => "escape".into(),
         "return" => "enter".into(),
@@ -466,25 +500,18 @@ fn extract_hotkey_parts(command: &Value) -> Option<Vec<String>> {
     let obj = command.as_object()?;
     let kind = obj.get("type")?.as_str()?;
     match kind {
-        "hotkey" => {
+        "hotkey" | "key" | "keydown" | "keypress" => {
             let key = obj.get("key")?.as_str()?;
             let mut parts: Vec<String> = obj
                 .get("modifiers")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(normalize_key_token).collect())
                 .unwrap_or_default();
-            parts.push(normalize_key_token(key));
-            parts.sort();
-            parts.dedup();
-            Some(parts)
-        }
-        "key" | "keydown" | "keypress" => {
-            let key = obj.get("key")?.as_str()?;
-            let mut parts: Vec<String> = obj
-                .get("modifiers")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(normalize_key_token).collect())
-                .unwrap_or_default();
+            for (flag, tok) in [("ctrl", "ctrl"), ("alt", "alt"), ("shift", "shift"), ("meta", "meta")] {
+                if obj.get(flag).and_then(Value::as_bool) == Some(true) {
+                    parts.push(tok.to_string());
+                }
+            }
             parts.push(normalize_key_token(key));
             parts.sort();
             parts.dedup();
@@ -745,8 +772,25 @@ mod tests {
         assert!(qa.can_terminal().is_err());
         assert!(qa.can_system_actions().is_err());
         assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "del", "modifiers": ["ctrl", "alt"]})).is_err());
-        // Superset modifiers must also be blocked (cannot bypass ctrl+alt+delete with extra shift).
+        // Superset modifiers, lctrl/lalt aliases, boolean flags, and held-modifier keydown bypasses must all be blocked.
         assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "del", "modifiers": ["ctrl", "alt", "shift"]})).is_err());
+        assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "del", "modifiers": ["lctrl", "lalt"]})).is_err());
+        assert!(qa.check_input_guardrails(&json!({"type": "keydown", "key": "del", "ctrl": true, "alt": true})).is_err());
+        assert!(qa.check_input_guardrails_with_held(
+            &json!({"type": "keydown", "key": "delete"}),
+            &["ctrl".to_string(), "alt".to_string()],
+        ).is_err());
+        // Non-admin RustDeskUser must not access local devices.db or privileged capabilities.
+        let rd_user = AgentIdentity::RustDeskUser {
+            username: "bob".into(),
+            is_admin: false,
+            access_token: Arc::new(zeroize::Zeroizing::new("tok".into())),
+        };
+        assert!(rd_user.can_access_device("win-qa-01").is_err());
+        assert!(rd_user.can_terminal().is_err());
+        assert!(rd_user.can_file_transfer().is_err());
+        assert!(rd_user.can_system_actions().is_err());
+        assert!(rd_user.can_input().is_ok());
         assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "f4", "modifiers": ["alt"]})).is_err());
         assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "c", "modifiers": ["ctrl"]})).is_ok());
         assert!(valid_bearer_token("abc-123_XYZ.token"));

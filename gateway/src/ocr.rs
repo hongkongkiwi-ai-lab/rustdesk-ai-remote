@@ -383,7 +383,8 @@ pub async fn run_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBox>, ApiError> {
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -395,12 +396,19 @@ pub async fn run_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBox>, ApiError> {
         }
     })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(png_bytes).await;
-        let _ = stdin.shutdown().await;
-    }
+    let stdin_opt = child.stdin.take();
+    let run_io = async move {
+        let write_fut = async move {
+            if let Some(mut stdin) = stdin_opt {
+                let _ = stdin.write_all(png_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let ((), out_res) = tokio::join!(write_fut, child.wait_with_output());
+        out_res
+    };
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), run_io)
         .await
         .map_err(|_| ApiError::upstream("OCR timed out after 15s"))?
         .map_err(|e| ApiError::internal(format!("OCR process failed: {e}")))?;

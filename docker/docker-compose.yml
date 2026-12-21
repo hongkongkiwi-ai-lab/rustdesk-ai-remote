@@ -1,6 +1,6 @@
 services:
   rd-mcp:
-    image: ghcr.io/spele1100/rustdesk-ai-remote:latest
+    image: ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote:latest
     build:
       context: ..
       dockerfile: Containerfile
@@ -23,12 +23,15 @@ services:
       # - ./rd-mcp.toml:/etc/rd-mcp/rd-mcp.toml:ro
     command:
       - "--http"
+      - "--mcp-http"
       - "--listen"
       - "0.0.0.0:8090"
       - "--devices-db"
       - "/data/devices/devices.db"
       - "--devices-key"
       - "/data/devices/devices.key"
+      - "--recordings-dir"
+      - "/data/recordings"
       # Uncomment when mounting rd-mcp.toml above:
       # - "--config"
       # - "/etc/rd-mcp/rd-mcp.toml"

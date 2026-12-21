@@ -3,12 +3,13 @@
 # Works with both Docker (`docker build -f Containerfile .`) and Apple Containers (`container build .`).
 
 FROM rust:1-bookworm AS builder-gateway
-ARG RDMCP_UPDATE_REPO=spele1100/rustdesk-ai-remote
+ARG RDMCP_UPDATE_REPO=hongkongkiwi-ai-lab/rustdesk-ai-remote
 ARG RDMCP_UPDATE_BASE_URL=""
 ENV RDMCP_UPDATE_REPO=${RDMCP_UPDATE_REPO}
 ENV RDMCP_UPDATE_BASE_URL=${RDMCP_UPDATE_BASE_URL}
 WORKDIR /src/gateway
-COPY gateway/ ./
+COPY gateway/Cargo.toml gateway/Cargo.lock gateway/build.rs ./
+COPY gateway/src ./src
 RUN cargo build --release --locked --bin rd-mcp --bin rd-mcp-devices
 
 FROM debian:trixie-slim AS builder-client
@@ -103,7 +104,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 ENTRYPOINT ["/opt/rd-mcp/rd-mcp"]
 CMD [ \
     "--http", \
+    "--mcp-http", \
     "--listen", "0.0.0.0:8090", \
     "--devices-db", "/data/devices/devices.db", \
-    "--devices-key", "/data/devices/devices.key" \
+    "--devices-key", "/data/devices/devices.key", \
+    "--recordings-dir", "/data/recordings" \
 ]

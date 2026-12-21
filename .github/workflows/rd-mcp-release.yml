@@ -20,8 +20,12 @@ permissions:
 
 jobs:
   gateway-test:
-    name: Gateway tests (Linux)
-    runs-on: ubuntu-latest
+    name: Gateway tests (Linux & macOS)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -196,14 +200,13 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --repo "${GITHUB_REPOSITORY}" \
             --generate-notes
-      - name: Trigger Homebrew tap auto-update (optional, if configured)
-        if: env.HOMEBREW_TAP_TOKEN != '' && env.HOMEBREW_TAP_REPO != ''
+      - name: Trigger Homebrew tap auto-update immediately (if HOMEBREW_TAP_TOKEN is configured)
+        if: env.HOMEBREW_TAP_TOKEN != ''
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
         run: |
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
-            "https://api.github.com/repos/${HOMEBREW_TAP_REPO}/dispatches" \
+            "https://api.github.com/repos/hongkongkiwi-ai-lab/homebrew-rustdesk-ai-remote/dispatches" \
             -d "{\"event_type\":\"release-published\",\"client_payload\":{\"tag\":\"${GITHUB_REF_NAME}\"}}"

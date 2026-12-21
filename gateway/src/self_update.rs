@@ -2,7 +2,7 @@
 //! a newer release, verifies SHA-256 checksums, and atomically replaces the installed binaries.
 //!
 //! The default repository and optional base URL are baked in at compile time via `build.rs`:
-//! - `RDMCP_UPDATE_REPO` (default: `spele1100/rustdesk-ai-remote`)
+//! - `RDMCP_UPDATE_REPO` (default: `hongkongkiwi-ai-lab/rustdesk-ai-remote`)
 //! - `RDMCP_UPDATE_BASE_URL` (optional custom release mirror)
 
 use std::fs;
@@ -329,15 +329,15 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.1.9"));
 
         let mut opts = SelfUpdateOptions::default();
-        assert_eq!(opts.repo, DEFAULT_UPDATE_REPO);
+        assert_eq!(opts.repo, "hongkongkiwi-ai-lab/rustdesk-ai-remote");
         assert_eq!(
             release_metadata_url(&opts),
-            format!("https://api.github.com/repos/{DEFAULT_UPDATE_REPO}/releases/latest")
+            "https://api.github.com/repos/hongkongkiwi-ai-lab/rustdesk-ai-remote/releases/latest"
         );
         opts.target_version = Some("v0.3.0".into());
         assert_eq!(
             release_metadata_url(&opts),
-            format!("https://api.github.com/repos/{DEFAULT_UPDATE_REPO}/releases/tags/v0.3.0")
+            "https://api.github.com/repos/hongkongkiwi-ai-lab/rustdesk-ai-remote/releases/tags/v0.3.0"
         );
         opts.base_url = Some("https://mirror.example.com/rd".into());
         assert_eq!(

@@ -10,7 +10,7 @@ fn main() {
     let repo = std::env::var("RDMCP_UPDATE_REPO")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "spele1100/rustdesk-ai-remote".to_string());
+        .unwrap_or_else(|| "hongkongkiwi-ai-lab/rustdesk-ai-remote".to_string());
     println!("cargo:rustc-env=RDMCP_UPDATE_REPO={repo}");
 
     let base_url = std::env::var("RDMCP_UPDATE_BASE_URL").unwrap_or_default();

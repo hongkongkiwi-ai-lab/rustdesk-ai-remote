@@ -1,7 +1,12 @@
 # Example rd-mcp.toml configuration for Docker, Apple Containers, or VPS deployments.
-# Bearer tokens never belong in this file; provide RDAI_TOKEN via the environment.
+# Bearer tokens never belong in this file; provide them via environment variables
+# (`RDAI_TOKEN` for admin, or `token_env` / `token_sha256` per agent below).
 
 bind = "0.0.0.0:8090"
+mcp_http = true
+mcp_path = "/mcp"
+# Allow container/reverse-proxy Host headers (or list explicit hosts like ["rd-mcp:8090", "localhost"]).
+allowed_hosts = ["*"]
 
 idle_lease_s = 600
 hard_cap_s = 3600
@@ -10,8 +15,74 @@ ws_port_range = "18080-18179"
 devices_db = "/data/devices/devices.db"
 devices_key = "/data/devices/devices.key"
 
+# Automatic reconnection with state verification
+auto_reconnect = true
+max_reconnect_attempts = 5
+reconnect_backoff_ms = 1000
+reconnect_max_backoff_ms = 30000
+
+# Default screenshot resizing & compression (saves agent vision tokens)
+screenshot_max_width = 1280
+screenshot_quality = 80
+
+# QA session recording (JSONL audit trail, screenshots, static HTML timeline report)
+recordings_dir = "/data/recordings"
+record_all = false
+record_video = false
+# Optional periodic timelapse screenshot capture in ms while recording (0 disables)
+record_interval_ms = 0
+
+# Persist non-secret session metadata across gateway restarts
+sessions_state_file = "/data/sessions.json"
+
+# File transfer safety cap (bytes; default 10 MiB)
+max_file_transfer_bytes = 10485760
+
+# Optional RustDesk Server Pro / rustdesk-api URL for bearer-token auth + address book sync
+# rustdesk_api_url = "https://rustdesk.example.com"
+
+# Optional native TLS (omit when terminating TLS in Caddy/Nginx/Tailscale)
+# tls_cert = "/etc/rd-mcp/cert.pem"
+# tls_key = "/etc/rd-mcp/key.pem"
+
+# Prometheus metrics scraping without bearer auth (default false = bearer token required)
+metrics_public = false
+
+# Optional global approval webhook for sensitive actions (terminal, system_action, file_transfer)
+# approval_webhook = "http://approver.internal:8080/approve"
+
 [server]
 # Self-hosted RustDesk rendezvous server (`host` defaults to port 21116).
 # Omit or leave devices' server empty to use RustDesk's public server.
 host = "hbbs.example.com:21116"
 key = ""
+
+# Per-agent device permissions (RBAC).
+# Each agent can only see and control its own sessions and permitted devices.
+[[agents]]
+name = "qa-bot"
+token_env = "QA_BOT_TOKEN"
+devices = ["win-qa-*", "android-qa-*", "linux-staging-*"]
+allow_ad_hoc = false
+allow_input = true
+allow_clipboard = true
+allow_file_transfer = true
+allow_terminal = true
+allow_system_actions = false
+allow_kill_all = false
+max_sessions = 3
+max_inputs_per_minute = 120
+blocked_hotkeys = ["ctrl+alt+delete", "alt+f4"]
+
+[[agents]]
+name = "observer"
+token_env = "OBSERVER_TOKEN"
+devices = ["*"]
+allow_ad_hoc = false
+allow_input = false
+allow_clipboard = false
+allow_file_transfer = false
+allow_terminal = false
+allow_system_actions = false
+allow_kill_all = false
+max_sessions = 2

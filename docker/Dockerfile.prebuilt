@@ -51,7 +51,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 ENTRYPOINT ["/opt/rd-mcp/rd-mcp"]
 CMD [ \
     "--http", \
+    "--mcp-http", \
     "--listen", "0.0.0.0:8090", \
     "--devices-db", "/data/devices/devices.db", \
-    "--devices-key", "/data/devices/devices.key" \
+    "--devices-key", "/data/devices/devices.key", \
+    "--recordings-dir", "/data/recordings" \
 ]

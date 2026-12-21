@@ -9,8 +9,8 @@
 #
 # Environment variables:
 #   RDAI_TOKEN         Required for `start` (unless agent tokens are configured in --config)
-#   RD_MCP_IMAGE       Image tag (default: rd-mcp:latest; or e.g.
-#                      ghcr.io/spele1100/rustdesk-ai-remote:latest)
+#   RD_MCP_IMAGE       Image tag (default: ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote:latest
+#                      or local `rd-mcp:latest` if already built)
 #   RD_MCP_NAME        Container name (default: rd-mcp)
 #   RD_MCP_PORT        Host loopback port (default: 8090)
 #   RD_MCP_BIND        Host bind IP (default: 127.0.0.1)
@@ -124,10 +124,11 @@ case "$cmd" in
         fi
 
         cmd_args=(
-            --http
+            --http --mcp-http
             --listen 0.0.0.0:8090
             --devices-db /data/devices/devices.db
             --devices-key /data/devices/devices.key
+            --recordings-dir /data/recordings
         )
         if [ -n "$config_file" ]; then
             abs_cfg=$(cd "$(dirname "$config_file")" && pwd)/$(basename "$config_file")

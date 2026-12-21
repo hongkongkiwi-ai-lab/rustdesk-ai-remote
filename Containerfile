@@ -2,7 +2,7 @@
 # Multi-stage, multi-arch (linux/amd64 & linux/arm64) OCI image for rd-mcp + headless-client.
 # Works with both Docker (`docker build -f Containerfile .`) and Apple Containers (`container build .`).
 
-FROM rust:1.88-bookworm AS builder-gateway
+FROM rust:1-bookworm AS builder-gateway
 ARG RDMCP_UPDATE_REPO=hongkongkiwi-ai-lab/rustdesk-ai-remote
 ARG RDMCP_UPDATE_BASE_URL=""
 ENV RDMCP_UPDATE_REPO=${RDMCP_UPDATE_REPO}
@@ -31,6 +31,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgtk-3-dev \
         libpulse-dev \
         libssl-dev \
+        libunwind-dev \
+        libva-dev \
+        libvdpau-dev \
         libxcb-randr0-dev \
         libxcb-shape0-dev \
         libxcb-xfixes0-dev \
@@ -45,12 +48,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust toolchain
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.88.0
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
 
 # Build vcpkg dependencies (libvpx, libyuv, opus, aom) for the target architecture (amd64 or arm64)
 RUN git clone --branch 2024.08.23 --depth=1 https://github.com/microsoft/vcpkg /vcpkg \
-    && /vcpkg/bootstrap-vcpkg.sh -disableMetrics \
-    && /vcpkg/vcpkg --disable-metrics install libvpx libyuv opus aom
+    && cd /vcpkg \
+    && ./bootstrap-vcpkg.sh -disableMetrics \
+    && ./vcpkg --disable-metrics install libvpx libyuv opus aom
 
 WORKDIR /src
 COPY . .

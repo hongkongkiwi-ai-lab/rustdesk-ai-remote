@@ -56,7 +56,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: headless-${{ matrix.arch }}
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -65,19 +68,21 @@ jobs:
             libgtk-3-dev libxcb-randr0-dev libxdo-dev libxfixes-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libasound2-dev libpulse-dev \
             libssl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libva-dev libvdpau-dev libunwind-dev \
             unzip zip curl
       - name: Cache vcpkg
         id: cache-vcpkg
         uses: actions/cache@v6
         with:
           path: /tmp/vcpkg
-          key: vcpkg-${{ matrix.arch }}-2024.08.23
+          key: vcpkg-classic-${{ matrix.arch }}-2024.08.23
       - name: Bootstrap vcpkg & codecs
         if: steps.cache-vcpkg.outputs.cache-hit != 'true'
         run: |
           git clone --branch 2024.08.23 --depth=1 https://github.com/microsoft/vcpkg /tmp/vcpkg
-          VCPKG_FORCE_SYSTEM_BINARIES=1 /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
-          VCPKG_FORCE_SYSTEM_BINARIES=1 /tmp/vcpkg/vcpkg --disable-metrics install libvpx libyuv opus aom
+          cd /tmp/vcpkg
+          VCPKG_FORCE_SYSTEM_BINARIES=1 ./bootstrap-vcpkg.sh -disableMetrics
+          VCPKG_FORCE_SYSTEM_BINARIES=1 ./vcpkg --disable-metrics install libvpx libyuv opus aom
       - name: Build headless-client
         env:
           VCPKG_ROOT: /tmp/vcpkg

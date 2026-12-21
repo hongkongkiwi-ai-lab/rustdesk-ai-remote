@@ -138,9 +138,13 @@ pub enum WsCommand {
     /// a single character) or a numeric key code (the earlier, and still accepted, form).
     #[serde(rename = "keypress")]
     KeyPress { key: String },
-    /// Type text.
+    /// Type text. Set `shift_enter_newlines` to send `Shift+Return` for `\n` instead of raw newlines.
     #[serde(rename = "type")]
-    Type { text: String },
+    Type {
+        text: String,
+        #[serde(default)]
+        shift_enter_newlines: bool,
+    },
     /// Hotkey combination (platform-independent ControlKey).
     /// modifiers: ["ctrl", "alt", "shift", "meta", "rctrl", "ralt", "rshift", "rwin"]
     /// key: "enter", "tab", "escape", "f1"-"f12", "up", "down", "left", "right",
@@ -347,10 +351,18 @@ pub fn frame_png_path() -> String {
 struct FrameState {
     /// When the most recent video frame batch was received.
     batch_at: Option<std::time::Instant>,
+    /// Monotonic counter incremented on every incoming video frame batch.
+    generation: u64,
     /// Set once a frame has been decoded successfully at least once.
     decoded: bool,
+    /// Generation of the currently decoded frame.
+    decoded_generation: u64,
     /// When the newest frame contained in the decoded image was received.
     decoded_frame_at: Option<std::time::Instant>,
+    /// Cached decoded PNG bytes for `decoded_generation` (avoids re-reading disk).
+    png_bytes: Option<Vec<u8>>,
+    /// Cached re-encoded image bytes keyed by `(generation, out_w, out_h, format, quality)`.
+    encoded_cache: Option<((u64, i32, i32, String, Option<u8>), Vec<u8>)>,
     w: i32,
     h: i32,
 }
@@ -689,6 +701,7 @@ impl WsBridge {
             "screen": screen,
             "active_display": self.get_active_display(),
             "displays": displays,
+            "frame_gen": self.frame_generation(),
             "last_frame_age_ms": self.last_frame_age_ms(),
             "login_error": status.login_error.clone(),
         });
@@ -698,10 +711,22 @@ impl WsBridge {
         resp
     }
 
+    /// Current monotonic frame batch generation (0 before any frame arrives).
+    pub fn frame_generation(&self) -> u64 {
+        self.frame.lock().unwrap().generation
+    }
+
+    /// True when the latest received frame batch has already been decoded.
+    pub fn is_decoded_current(&self) -> bool {
+        let frame = self.frame.lock().unwrap();
+        frame.decoded && frame.generation > 0 && frame.decoded_generation == frame.generation
+    }
+
     /// Record that a video frame batch (w x h) was just received.
     pub fn note_frame_batch(&self, w: i32, h: i32) {
         let mut frame = self.frame.lock().unwrap();
         frame.batch_at = Some(std::time::Instant::now());
+        frame.generation = frame.generation.saturating_add(1);
         if w > 0 && h > 0 {
             frame.w = w;
             frame.h = h;
@@ -716,6 +741,19 @@ impl WsBridge {
         if frame.decoded_frame_at.map_or(true, |t| frame_at > t) {
             frame.decoded = true;
             frame.decoded_frame_at = Some(frame_at);
+            frame.decoded_generation = frame.generation;
+        }
+    }
+
+    /// Record a decoded frame along with its generation and in-memory PNG bytes.
+    pub fn note_frame_decoded_bytes(&self, frame_at: std::time::Instant, gen: u64, png_bytes: Vec<u8>) {
+        let mut frame = self.frame.lock().unwrap();
+        if gen >= frame.decoded_generation && frame.decoded_frame_at.map_or(true, |t| frame_at >= t) {
+            frame.decoded = true;
+            frame.decoded_frame_at = Some(frame_at);
+            frame.decoded_generation = gen;
+            frame.png_bytes = Some(png_bytes);
+            frame.encoded_cache = None;
         }
     }
 
@@ -761,12 +799,12 @@ impl WsBridge {
     ) -> Result<serde_json::Value, String> {
         use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
         let format = if format.eq_ignore_ascii_case("png") { "png" } else { "jpeg" };
-        let (w, h) = {
+        let (w, h, decoded_gen, cached_png) = {
             let frame = self.frame.lock().unwrap();
             if !frame.decoded {
                 return Err("No frame yet".to_owned());
             }
-            (frame.w, frame.h)
+            (frame.w, frame.h, frame.decoded_generation, frame.png_bytes.clone())
         };
         let mut scale = 1.0_f64;
         if max_width > 0 && w > max_width as i32 {
@@ -783,9 +821,23 @@ impl WsBridge {
         } else {
             (w, h)
         };
+        let cache_key = (decoded_gen, out_w, out_h, format.to_string(), quality);
+        let cached_encoded = {
+            let frame = self.frame.lock().unwrap();
+            frame
+                .encoded_cache
+                .as_ref()
+                .filter(|(k, _)| *k == cache_key)
+                .map(|(_, v)| v.clone())
+        };
         let src = frame_png_path();
-        let data: Vec<u8> = if format == "png" && (out_w, out_h) == (w, h) {
-            std::fs::read(&src).map_err(|e| format!("Reading frame failed: {}", e))?
+        let data: Vec<u8> = if let Some(hit) = cached_encoded {
+            hit
+        } else if format == "png" && (out_w, out_h) == (w, h) {
+            match cached_png {
+                Some(bytes) => bytes,
+                None => std::fs::read(&src).map_err(|e| format!("Reading frame failed: {}", e))?,
+            }
         } else {
             static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let req_id = REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -821,7 +873,12 @@ impl WsBridge {
                 Err(e) => Err(format!("Frame encode failed to start: {}", e)),
             };
             let _ = std::fs::remove_file(&tmp);
-            result?
+            let encoded = result?;
+            let mut frame = self.frame.lock().unwrap();
+            if frame.decoded_generation == decoded_gen {
+                frame.encoded_cache = Some((cache_key, encoded.clone()));
+            }
+            encoded
         };
         let age_ms = self.last_frame_age_ms().unwrap_or(0);
         let bytes = data.len();
@@ -830,6 +887,7 @@ impl WsBridge {
             "format": format,
             "width": out_w,
             "height": out_h,
+            "frame_gen": decoded_gen,
             "age_ms": age_ms,
             "bytes": bytes,
             "data": STANDARD.encode(data),

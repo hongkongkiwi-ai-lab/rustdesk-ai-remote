@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -86,9 +86,11 @@ pub async fn serve_tls(listener: TcpListener, app: Router, acceptor: TlsAcceptor
             let mut builder = Builder::new(TokioExecutor::new());
             builder
                 .http1()
+                .timer(TokioTimer::new())
                 .header_read_timeout(std::time::Duration::from_secs(15));
             builder
                 .http2()
+                .timer(TokioTimer::new())
                 .keep_alive_interval(std::time::Duration::from_secs(30))
                 .keep_alive_timeout(std::time::Duration::from_secs(15));
             if let Err(e) = builder

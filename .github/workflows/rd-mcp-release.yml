@@ -103,6 +103,14 @@ jobs:
         run: |
           cd gateway
           ./scripts/build-release.sh --client ../target/release/headless-client --out ../dist
+      - name: Smoke-test Linux tarball and install.sh
+        run: |
+          tarball=$(ls dist/rd-mcp-*-linux-*.tar.gz | head -n 1)
+          tmp=$(mktemp -d)
+          tar -xzf "$tarball" -C "$tmp"
+          "$tmp/install.sh" --prefix "$tmp/installed"
+          "$tmp/installed/rd-mcp" --version
+          rm -rf "$tmp"
       - name: Stage prebuilt binaries for OCI image
         run: |
           mkdir -p dist/bin-${{ matrix.arch }}
@@ -147,6 +155,13 @@ jobs:
           (cd "$stage" && shasum -a 256 rd-mcp rd-mcp-devices README.md LICENSE > SHA256SUMS)
           mkdir -p ../dist
           tar -C "$stage" -czf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" rd-mcp rd-mcp-devices install.sh README.md LICENSE SHA256SUMS
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            smoke=$(mktemp -d)
+            tar -xzf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" -C "$smoke"
+            "$smoke/install.sh" --prefix "$smoke/installed"
+            "$smoke/installed/rd-mcp" --version
+            rm -rf "$smoke"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: binaries-macos-${{ matrix.target }}

@@ -82,6 +82,10 @@ pub struct ScreenshotCacheKey {
     pub quality: Option<u8>,
     pub crop: Option<CropRect>,
     pub grayscale: bool,
+    pub grid: bool,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub ocr_marks: bool,
 }
 
 /// Parsed screenshot request options.
@@ -97,6 +101,14 @@ pub struct ScreenshotOptions {
     /// Optional ETag frame generation: if the remote frame has not advanced past this value,
     /// return `{"type":"screenshot","unchanged":true,"frame_gen":<gen>}` without re-encoding.
     pub if_changed_since: Option<u64>,
+    /// Draw a labeled coordinate grid (`A1`..`H6`) over the screenshot to aid click accuracy.
+    pub grid: bool,
+    /// Optional grid columns (default 8, range 2..=26).
+    pub grid_cols: Option<u32>,
+    /// Optional grid rows (default 6, range 2..=26).
+    pub grid_rows: Option<u32>,
+    /// Run OCR and draw numbered Set-of-Marks bounding boxes (`[1]`, `[2]`, ...) clickable via `click_mark`.
+    pub ocr_marks: bool,
 }
 
 impl ScreenshotOptions {
@@ -153,11 +165,47 @@ impl ScreenshotOptions {
                     .ok_or_else(|| ApiError::bad_request("if_changed_since must be a non-negative integer"))?,
             );
         }
+        if let Some(g) = obj.get("grid").filter(|v| !v.is_null()) {
+            opts.grid = g
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request("grid must be a boolean"))?;
+        }
+        if let Some(c) = obj.get("grid_cols").filter(|v| !v.is_null()) {
+            let c = c
+                .as_u64()
+                .filter(|&v| (2..=26).contains(&v))
+                .ok_or_else(|| ApiError::bad_request("grid_cols must be an integer between 2 and 26"))?;
+            opts.grid_cols = Some(c as u32);
+        }
+        if let Some(r) = obj.get("grid_rows").filter(|v| !v.is_null()) {
+            let r = r
+                .as_u64()
+                .filter(|&v| (2..=26).contains(&v))
+                .ok_or_else(|| ApiError::bad_request("grid_rows must be an integer between 2 and 26"))?;
+            opts.grid_rows = Some(r as u32);
+        }
+        if let Some(m) = obj.get("ocr_marks").filter(|v| !v.is_null()) {
+            opts.ocr_marks = m
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request("ocr_marks must be a boolean"))?;
+        }
         Ok(opts)
+    }
+
+    pub fn effective_grid_dims(&self) -> (u32, u32) {
+        (
+            self.grid_cols.unwrap_or(8).clamp(2, 26),
+            self.grid_rows.unwrap_or(6).clamp(2, 26),
+        )
     }
 
     /// Build a cache key for a given monotonic frame generation.
     pub fn cache_key(&self, frame_gen: u64) -> ScreenshotCacheKey {
+        let (gc, gr) = if self.grid {
+            self.effective_grid_dims()
+        } else {
+            (0, 0)
+        };
         ScreenshotCacheKey {
             frame_gen,
             max_width: self.max_width,
@@ -166,15 +214,19 @@ impl ScreenshotOptions {
             quality: self.quality,
             crop: self.crop,
             grayscale: self.grayscale,
+            grid: self.grid,
+            grid_cols: gc,
+            grid_rows: gr,
+            ocr_marks: self.ocr_marks,
         }
     }
 
     /// Build the WebSocket command sent to `headless-client`.
-    /// When `crop` is set, request the unscaled PNG so crop coordinates match the full remote
-    /// screen cleanly before any resize/compression.
+    /// When `crop` or `ocr_marks` is set, request the unscaled PNG so crop and OCR coordinates
+    /// match the full remote screen cleanly before any resize/compression.
     pub fn to_client_command(&self) -> Value {
         let mut cmd = json!({"type": "screenshot"});
-        if self.crop.is_some() {
+        if self.crop.is_some() || self.ocr_marks {
             cmd["format"] = json!("png");
             return cmd;
         }
@@ -205,7 +257,7 @@ impl ScreenshotOptions {
 
     /// Whether gateway-side post-processing is required on top of the client's reply.
     pub fn needs_postprocess(&self, client_reply: &Value) -> bool {
-        if self.crop.is_some() || self.grayscale || self.quality.is_some() {
+        if self.crop.is_some() || self.grayscale || self.quality.is_some() || self.grid || self.ocr_marks {
             return true;
         }
         if self.format == Some(ImageFormatKind::Webp) {
@@ -233,13 +285,23 @@ impl ScreenshotOptions {
     }
 }
 
-/// Apply gateway-side crop / grayscale / resize / compression to a client screenshot reply.
+/// Apply gateway-side crop / grayscale / resize / overlays / compression to a client screenshot reply.
 /// If no post-processing is needed, returns the client reply untouched (zero overhead).
-pub fn postprocess_reply(mut reply: Value, opts: &ScreenshotOptions) -> Result<Value, ApiError> {
+pub fn postprocess_reply(reply: Value, opts: &ScreenshotOptions) -> Result<Value, ApiError> {
+    postprocess_reply_with_marks(reply, opts, None)
+}
+
+/// Same as [`postprocess_reply`], optionally drawing numbered Set-of-Marks boxes from `marks`
+/// (whose coordinates are in the pre-resize cropped image space).
+pub fn postprocess_reply_with_marks(
+    mut reply: Value,
+    opts: &ScreenshotOptions,
+    marks: Option<&[crate::ocr::OcrMark]>,
+) -> Result<Value, ApiError> {
     if reply.get("type").and_then(Value::as_str) != Some("screenshot") {
         return Ok(reply);
     }
-    if !opts.needs_postprocess(&reply) {
+    if !opts.needs_postprocess(&reply) && marks.is_none() {
         return Ok(reply);
     }
     let data_b64 = reply
@@ -266,6 +328,9 @@ pub fn postprocess_reply(mut reply: Value, opts: &ScreenshotOptions) -> Result<V
         img = img.crop_imm(c.x, c.y, cw, ch);
     }
 
+    let pre_resize_w = img.width().max(1);
+    let pre_resize_h = img.height().max(1);
+
     if opts.grayscale {
         img = img.grayscale();
     }
@@ -279,6 +344,28 @@ pub fn postprocess_reply(mut reply: Value, opts: &ScreenshotOptions) -> Result<V
     );
     if (target_w, target_h) != (w, h) {
         img = img.resize_exact(target_w, target_h, FilterType::Triangle);
+    }
+
+    if opts.grid || marks.is_some_and(|m| !m.is_empty()) {
+        let mut rgba = img.to_rgba8();
+        if opts.grid {
+            let (cols, rows) = opts.effective_grid_dims();
+            draw_coordinate_grid(&mut rgba, cols, rows);
+            reply["grid"] = json!({
+                "cols": cols,
+                "rows": rows,
+                "cell_width": pre_resize_w as f64 / cols as f64,
+                "cell_height": pre_resize_h as f64 / rows as f64,
+            });
+        }
+        if let Some(m) = marks {
+            if !m.is_empty() {
+                let sx = rgba.width() as f64 / pre_resize_w as f64;
+                let sy = rgba.height() as f64 / pre_resize_h as f64;
+                draw_ocr_marks(&mut rgba, m, sx, sy);
+            }
+        }
+        img = image::DynamicImage::ImageRgba8(rgba);
     }
 
     let out_fmt = opts
@@ -418,6 +505,8 @@ pub struct SettleDetector {
     pub change_threshold: u8,
     last_sig: Option<Vec<u8>>,
     stable_since: Option<Duration>,
+    saw_change: bool,
+    observations: u32,
 }
 
 impl SettleDetector {
@@ -431,17 +520,26 @@ impl SettleDetector {
             change_threshold: 12,
             last_sig: None,
             stable_since: None,
+            saw_change: false,
+            observations: 0,
         }
     }
 
     /// Observe a frame signature at `elapsed` since the action. Returns `true` when settled.
     pub fn observe(&mut self, elapsed: Duration, sig: &[u8]) -> bool {
+        self.observations = self.observations.saturating_add(1);
         if elapsed >= self.max_wait {
             return true;
         }
         let changed = match &self.last_sig {
             None => true,
-            Some(prev) => max_cell_diff(prev, sig) >= self.change_threshold,
+            Some(prev) => {
+                let c = max_cell_diff(prev, sig) >= self.change_threshold;
+                if c {
+                    self.saw_change = true;
+                }
+                c
+            }
         };
         if changed {
             self.last_sig = Some(sig.to_vec());
@@ -459,6 +557,209 @@ impl SettleDetector {
         self.stable_since
             .map(|since| elapsed.saturating_sub(since) >= needed)
             .unwrap_or(false)
+    }
+
+    /// Classify how the settle loop finished for content-free step tracing.
+    pub fn outcome(&self, elapsed: Duration) -> crate::step_trace::SettleOutcome {
+        if elapsed >= self.max_wait {
+            crate::step_trace::SettleOutcome::Timeout
+        } else if self.saw_change {
+            crate::step_trace::SettleOutcome::Changed
+        } else {
+            crate::step_trace::SettleOutcome::Stillness
+        }
+    }
+}
+
+/// Resolve a grid cell label like `"C4"` (1-based row, A-based column) to native center pixels.
+pub fn parse_grid_cell(
+    cell: &str,
+    native_w: u32,
+    native_h: u32,
+    cols: u32,
+    rows: u32,
+) -> Result<(i64, i64), ApiError> {
+    let s = cell.trim().to_ascii_uppercase();
+    let mut chars = s.chars();
+    let col_ch = chars
+        .next()
+        .filter(|c| c.is_ascii_uppercase())
+        .ok_or_else(|| ApiError::bad_request(format!("invalid grid cell \"{cell}\"; expected e.g. A1")))?;
+    let col = (col_ch as u8 - b'A') as u32;
+    let row_str: String = chars.collect();
+    let row_1: u32 = row_str
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("invalid grid cell \"{cell}\"; expected e.g. A1")))?;
+    if col >= cols || row_1 == 0 || row_1 > rows {
+        return Err(ApiError::bad_request(format!(
+            "grid cell \"{cell}\" is outside {cols}x{rows} grid"
+        )));
+    }
+    let row = row_1 - 1;
+    let cx = (((col as f64 + 0.5) / cols as f64) * native_w as f64).round() as i64;
+    let cy = (((row as f64 + 0.5) / rows as f64) * native_h as f64).round() as i64;
+    Ok((
+        cx.clamp(0, native_w.saturating_sub(1) as i64),
+        cy.clamp(0, native_h.saturating_sub(1) as i64),
+    ))
+}
+
+/// Draw a semi-transparent labeled coordinate grid (`A1`, `B1`, ...) onto `img`.
+pub fn draw_coordinate_grid(img: &mut image::RgbaImage, cols: u32, rows: u32) {
+    let (w, h) = (img.width(), img.height());
+    if w < 16 || h < 16 || cols < 2 || rows < 2 {
+        return;
+    }
+    let line_color = [0u8, 220, 255, 140];
+    for c in 1..cols {
+        let x = ((c as f64 / cols as f64) * w as f64).round() as u32;
+        if x < w {
+            for y in 0..h {
+                blend_pixel(img, x, y, line_color);
+            }
+        }
+    }
+    for r in 1..rows {
+        let y = ((r as f64 / rows as f64) * h as f64).round() as u32;
+        if y < h {
+            for x in 0..w {
+                blend_pixel(img, x, y, line_color);
+            }
+        }
+    }
+    for r in 0..rows {
+        let y0 = ((r as f64 / rows as f64) * h as f64).round() as u32;
+        for c in 0..cols {
+            let x0 = ((c as f64 / cols as f64) * w as f64).round() as u32;
+            let col_ch = (b'A' + (c as u8 % 26)) as char;
+            let label = format!("{col_ch}{}", r + 1);
+            draw_badge(img, x0.saturating_add(3), y0.saturating_add(3), &label, [15, 23, 42, 195], [255, 255, 255, 255]);
+        }
+    }
+}
+
+/// Draw numbered Set-of-Marks bounding boxes and pill badges (`1`, `2`, ...) onto `img`.
+pub fn draw_ocr_marks(
+    img: &mut image::RgbaImage,
+    marks: &[crate::ocr::OcrMark],
+    scale_x: f64,
+    scale_y: f64,
+) {
+    let (w, h) = (img.width(), img.height());
+    if w < 8 || h < 8 {
+        return;
+    }
+    let border = [255u8, 64, 64, 225];
+    for m in marks {
+        let x0 = ((m.x as f64 * scale_x).round() as u32).min(w.saturating_sub(1));
+        let y0 = ((m.y as f64 * scale_y).round() as u32).min(h.saturating_sub(1));
+        let x1 = (((m.x + m.width) as f64 * scale_x).round() as u32).min(w.saturating_sub(1));
+        let y1 = (((m.y + m.height) as f64 * scale_y).round() as u32).min(h.saturating_sub(1));
+        draw_rect_outline(img, x0, y0, x1, y1, border);
+        let label = m.id.to_string();
+        let bx = x0;
+        let by = y0.saturating_sub(11);
+        draw_badge(img, bx, by, &label, [220, 38, 38, 235], [255, 255, 255, 255]);
+    }
+}
+
+fn blend_pixel(img: &mut image::RgbaImage, x: u32, y: u32, src: [u8; 4]) {
+    if x >= img.width() || y >= img.height() {
+        return;
+    }
+    let dst = img.get_pixel_mut(x, y);
+    let a = src[3] as f32 / 255.0;
+    let inv = 1.0 - a;
+    dst[0] = (src[0] as f32 * a + dst[0] as f32 * inv).round() as u8;
+    dst[1] = (src[1] as f32 * a + dst[1] as f32 * inv).round() as u8;
+    dst[2] = (src[2] as f32 * a + dst[2] as f32 * inv).round() as u8;
+    dst[3] = 255;
+}
+
+fn draw_rect_outline(img: &mut image::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 4]) {
+    for x in x0..=x1 {
+        blend_pixel(img, x, y0, color);
+        blend_pixel(img, x, y1, color);
+    }
+    for y in y0..=y1 {
+        blend_pixel(img, x0, y, color);
+        blend_pixel(img, x1, y, color);
+    }
+}
+
+fn draw_badge(
+    img: &mut image::RgbaImage,
+    x: u32,
+    y: u32,
+    text: &str,
+    bg: [u8; 4],
+    fg: [u8; 4],
+) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let bw = (chars.len() as u32) * 6 + 3;
+    let bh = 11u32;
+    for dy in 0..bh {
+        for dx in 0..bw {
+            blend_pixel(img, x.saturating_add(dx), y.saturating_add(dy), bg);
+        }
+    }
+    for (idx, ch) in chars.iter().enumerate() {
+        let glyph = glyph_5x7(*ch);
+        let gx = x.saturating_add(2 + (idx as u32) * 6);
+        let gy = y.saturating_add(2);
+        for (row_i, bits) in glyph.iter().enumerate() {
+            for col_i in 0..5u32 {
+                if (bits & (1 << (4 - col_i))) != 0 {
+                    blend_pixel(img, gx + col_i, gy + row_i as u32, fg);
+                }
+            }
+        }
+    }
+}
+
+/// Minimal 5x7 bitmap font for `0-9` and `A-Z` (each byte's low 5 bits = one row).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        _ => [0; 7],
     }
 }
 

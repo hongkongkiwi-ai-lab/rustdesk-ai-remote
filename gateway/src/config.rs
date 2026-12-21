@@ -125,6 +125,16 @@ pub struct Config {
     #[arg(long, default_value = "/mcp")]
     pub mcp_path: String,
 
+    /// Optional Unix domain socket path (mode 0600) serving MCP JSON-RPC for local multi-client access
+    /// without binding a TCP port (Unix only).
+    #[arg(long)]
+    pub mcp_socket: Option<PathBuf>,
+
+    /// Optional path for content-free rotating step trace JSONL (`steps.jsonl`, mode 0600, 2 MiB rotation).
+    /// Logs action kind, coords, duration, and settle outcome — never typed text, secrets, or screenshots.
+    #[arg(long)]
+    pub step_trace: Option<PathBuf>,
+
     /// Allowed `Host` headers for Streamable HTTP MCP (comma-separated, e.g. `rd-mcp:8090,localhost`).
     /// When omitted and bound to loopback, defaults to loopback hosts; use `*` behind a trusted proxy.
     #[arg(long, value_delimiter = ',')]
@@ -341,6 +351,8 @@ struct FileConfig {
     devices_key: Option<PathBuf>,
     mcp_http: Option<bool>,
     mcp_path: Option<String>,
+    mcp_socket: Option<PathBuf>,
+    step_trace: Option<PathBuf>,
     allowed_hosts: Option<Vec<String>>,
     auto_reconnect: Option<bool>,
     max_reconnect_attempts: Option<u32>,
@@ -491,6 +503,12 @@ impl Config {
         }
         if let (Some(v), false) = (file.mcp_path, from_cli("mcp_path")) {
             self.mcp_path = v;
+        }
+        if let (Some(v), false) = (file.mcp_socket, from_cli("mcp_socket")) {
+            self.mcp_socket = Some(v);
+        }
+        if let (Some(v), false) = (file.step_trace, from_cli("step_trace")) {
+            self.step_trace = Some(v);
         }
         if let (Some(v), false) = (file.allowed_hosts, from_cli("allowed_hosts")) {
             self.allowed_hosts = v;

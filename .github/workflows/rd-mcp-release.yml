@@ -22,11 +22,12 @@ jobs:
   gateway-test:
     name: Gateway tests (Linux & macOS)
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -52,7 +53,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - uses: dtolnay/rust-toolchain@1.88.0
@@ -67,7 +68,7 @@ jobs:
             unzip zip curl
       - name: Cache vcpkg
         id: cache-vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /tmp/vcpkg
           key: vcpkg-${{ matrix.arch }}-2024.08.23
@@ -92,7 +93,7 @@ jobs:
         run: |
           mkdir -p dist/bin-${{ matrix.arch }}
           cp gateway/target/release/rd-mcp gateway/target/release/rd-mcp-devices target/release/headless-client dist/bin-${{ matrix.arch }}/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries-linux-${{ matrix.arch }}
           path: |
@@ -106,9 +107,9 @@ jobs:
     strategy:
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -130,7 +131,7 @@ jobs:
           chmod 755 "$stage/rd-mcp" "$stage/rd-mcp-devices"
           mkdir -p ../dist
           tar -C "$stage" -czf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" rd-mcp rd-mcp-devices README.md LICENSE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries-macos-${{ matrix.target }}
           path: dist/rd-mcp-*.tar.gz
@@ -140,8 +141,8 @@ jobs:
     needs: build-linux
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: binaries-linux-*
           path: artifacts
@@ -177,7 +178,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: binaries-*
           path: artifacts

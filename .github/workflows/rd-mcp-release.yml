@@ -192,7 +192,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-assets/* --generate-notes
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --generate-notes
       - name: Trigger Homebrew tap auto-update immediately (if HOMEBREW_TAP_TOKEN is configured)
         if: env.HOMEBREW_TAP_TOKEN != ''
         env:

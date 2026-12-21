@@ -3,10 +3,14 @@
 # Works with both Docker (`docker build -f Containerfile .`) and Apple Containers (`container build .`).
 
 FROM rust:1.88-bookworm AS builder-gateway
+ARG RDMCP_UPDATE_REPO=hongkongkiwi-ai-lab/rustdesk-ai-remote
+ARG RDMCP_UPDATE_BASE_URL=""
+ENV RDMCP_UPDATE_REPO=${RDMCP_UPDATE_REPO}
+ENV RDMCP_UPDATE_BASE_URL=${RDMCP_UPDATE_BASE_URL}
 WORKDIR /src/gateway
-COPY gateway/Cargo.toml gateway/Cargo.lock ./
+COPY gateway/Cargo.toml gateway/Cargo.lock gateway/build.rs ./
 COPY gateway/src ./src
-RUN cargo build --release --bin rd-mcp --bin rd-mcp-devices
+RUN cargo build --release --locked --bin rd-mcp --bin rd-mcp-devices
 
 FROM debian:trixie-slim AS builder-client
 ARG DEBIAN_FRONTEND=noninteractive
@@ -59,7 +63,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         ffmpeg \
-        libasound2 \
+        libasound2t64 \
+        libgstreamer1.0-0 \
+        libgstreamer-plugins-base1.0-0 \
         libgtk-3-0t64 \
         libpulse0 \
         libssl3t64 \

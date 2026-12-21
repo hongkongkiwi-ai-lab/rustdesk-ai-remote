@@ -15,11 +15,9 @@ use base::message_proto::{PointerDeviceEvent, TouchEvent};
 use hbb_common::{
     allow_err,
     config::{self, LocalConfig, Config},
-    futures::SinkExt,
     log,
     protobuf::{Message as _, EnumOrUnknown},
     rendezvous_proto::ConnType,
-    tcp,
     timeout,
     tokio,
     ResultType, Stream,
@@ -214,6 +212,7 @@ fn main() {
 
                 let mut authenticated = false;
                 let mut waiting_for_accept = false;
+                let mut totp_sent = false;
                 let mut screen_w: i32 = 0;
                 let mut screen_h: i32 = 0;
                 // Frames since the newest keyframe (that keyframe first): a whole GOP is
@@ -251,7 +250,7 @@ fn main() {
                                                 log::info!("[headless] Got hash challenge, authenticating...");
                                                 handler.handle_hash(&password, hash, &mut Default::default(), &mut stream).await;
                                             }
-                                            Some(message::Union::Auth2FA(_)) => {
+                                            Some(message::Union::Auth2fa(_)) => {
                                                 if !totp_code.is_empty() {
                                                     log::info!("[headless] Sending 2FA TOTP code...");
                                                     let mut msg = Message::new();
@@ -267,6 +266,17 @@ fn main() {
                                             Some(message::Union::LoginResponse(lr)) => {
                                                 match lr.union {
                                                     Some(login_response::Union::Error(err)) => {
+                                                        if err == client::REQUIRE_2FA && !totp_code.is_empty() && !totp_sent {
+                                                            totp_sent = true;
+                                                            log::info!("[headless] Peer requested 2FA; sending TOTP code...");
+                                                            let mut msg = Message::new();
+                                                            msg.set_auth_2fa(Auth2FA {
+                                                                code: totp_code.clone(),
+                                                                ..Default::default()
+                                                            });
+                                                            allow_err!(stream.send(&msg).await);
+                                                            continue;
+                                                        }
                                                         log::error!("[headless] Login error: {}", err);
                                                         let keep_going = handler.handle_login_error(&err);
                                                         if !keep_going {
@@ -376,7 +386,7 @@ fn main() {
                                                     }
                                                 }
                                             }
-                                            Some(msg) => {
+                                            Some(_msg) => {
                                                 if authenticated {
                                                     // Log which message type field number
                                                     log::info!("[headless] unhandled message, union is some");
@@ -682,7 +692,12 @@ async fn ensure_terminal_stream(
     }
 
     let mut action = TerminalAction::new();
-    action.set_open(OpenTerminal { terminal_id: 1, rows, cols, ..Default::default() });
+    action.set_open(OpenTerminal {
+        terminal_id: 1,
+        rows: rows.max(1) as u32,
+        cols: cols.max(1) as u32,
+        ..Default::default()
+    });
     let mut msg = Message::new();
     msg.set_terminal_action(action);
     stream.send(&msg).await.map_err(|e| format!("terminal open failed: {e}"))?;
@@ -768,7 +783,7 @@ async fn execute_file_op(
     use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
-    let mut handler = HeadlessSession::new(id, password, sender, bridge);
+    let handler = HeadlessSession::new(id, password, sender, bridge);
     handler.get_lch().write().unwrap().initialize(
         id.to_owned(),
         ConnType::FILE_TRANSFER,
@@ -1679,7 +1694,7 @@ fn nav_recent(
 
 #[cfg(test)]
 mod frame_freshness_tests {
-    use super::{decode_latest_frame, write_ivf};
+    use super::{decode_latest_frame, write_ivf, VideoCodec};
 
     /// A fresh directory for one test (left in place: no temp-file dependency).
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
@@ -1749,11 +1764,11 @@ mod frame_freshness_tests {
         let png = png.to_str().unwrap();
 
         // Buffer holding all three frames, as the session loop does between two keyframes.
-        assert!(decode_latest_frame(&frames, 64, 64, png).unwrap());
+        assert!(decode_latest_frame(VideoCodec::Vp9, &frames, 64, 64, png).unwrap());
         assert!(near(first_pixel(std::path::Path::new(png)), [0, 0, 254]), "got the first frame, not the newest");
 
         // The same after the buffer was rewritten with a new batch.
-        assert!(decode_latest_frame(&frames[..2], 64, 64, png).unwrap());
+        assert!(decode_latest_frame(VideoCodec::Vp9, &frames[..2], 64, 64, png).unwrap());
         assert!(near(first_pixel(std::path::Path::new(png)), [0, 254, 0]), "got the first frame, not the newest");
     }
 
@@ -1761,7 +1776,7 @@ mod frame_freshness_tests {
     fn write_ivf_round_trips_frames() {
         let dir = scratch_dir("ivf");
         let ivf = dir.join("w.ivf");
-        write_ivf(ivf.to_str().unwrap(), &[(vec![1, 2, 3], 7), (vec![4], 9)], 8, 6).unwrap();
+        write_ivf(ivf.to_str().unwrap(), b"VP90", &[(vec![1, 2, 3], 7), (vec![4], 9)], 8, 6).unwrap();
         assert_eq!(read_ivf(ivf.to_str().unwrap()), vec![(vec![1, 2, 3], 7), (vec![4], 9)]);
     }
 }

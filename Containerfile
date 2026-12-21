@@ -66,6 +66,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         ffmpeg \
+        tesseract-ocr \
         libasound2t64 \
         libgstreamer1.0-0 \
         libgstreamer-plugins-base1.0-0 \

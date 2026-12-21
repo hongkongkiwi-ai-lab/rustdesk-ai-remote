@@ -15,8 +15,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   gateway-test:
@@ -141,6 +140,9 @@ jobs:
     name: Publish multi-arch OCI image (Docker & Apple Containers)
     needs: build-linux
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -170,14 +172,21 @@ jobs:
           docker buildx build --platform linux/arm64 \
             -f docker/Dockerfile.prebuilt --build-arg BIN_DIR=dist/linux-arm64 \
             -t "${IMAGE}:${TAG}-arm64" --push .
-          docker buildx imagetools create -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" \
-            "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            docker buildx imagetools create -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" \
+              "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          else
+            docker buildx imagetools create -t "${IMAGE}:${TAG}" \
+              "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          fi
 
   github-release:
     name: Create GitHub Release & Notify Homebrew Tap
     needs: [build-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:

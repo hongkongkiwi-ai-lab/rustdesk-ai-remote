@@ -36,6 +36,7 @@ pub struct Gateway {
 
 /// `connect` arguments. No `Debug` on purpose: it carries secrets.
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ConnectArgs {
     /// Name of a device in the gateway's device store or RustDesk Pro address book. Mutually exclusive with `target_id` and `password`
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,12 +80,30 @@ struct ConnectArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SessionArgs {
     /// Session id returned by `connect`
     id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SessionHistoryArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// Optional substring filter matching action kind, key, or settle outcome
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
+    /// Pagination cursor: return entries with `seq < before`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<u64>,
+    /// Maximum entries to return (default 20, max 100)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct CropArgs {
     x: u32,
     y: u32,
@@ -93,6 +112,7 @@ struct CropArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ScreenshotArgs {
     /// Session id returned by `connect`
     id: String,
@@ -132,6 +152,7 @@ struct ScreenshotArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct FindTextArgs {
     /// Session id returned by `connect`
     id: String,
@@ -152,6 +173,7 @@ struct FindTextArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ClickTextArgs {
     /// Session id returned by `connect`
     id: String,
@@ -172,6 +194,9 @@ struct ClickTextArgs {
     /// If true, return the matched coordinates without sending a click
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
+    /// Optimistic concurrency guard: abort with 409 if remote frame_gen changed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    if_frame_gen: Option<u64>,
     /// Wait up to this many ms for the screen to settle after clicking
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wait_settle_ms: Option<u64>,
@@ -181,6 +206,7 @@ struct ClickTextArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ClickMarkArgs {
     /// Session id returned by `connect`
     id: String,
@@ -193,6 +219,12 @@ struct ClickMarkArgs {
     /// Click type: `left` (default), `right`, `double`, `triple`, or `middle`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     button: Option<String>,
+    /// Allow clicking a mark even if the remote screen changed since it was captured (default false)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_stale: Option<bool>,
+    /// Optimistic concurrency guard: abort with 409 if remote frame_gen changed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    if_frame_gen: Option<u64>,
     /// Wait up to this many ms for the screen to settle after clicking
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wait_settle_ms: Option<u64>,
@@ -202,6 +234,7 @@ struct ClickMarkArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct InputArgs {
     /// Session id returned by `connect`
     id: String,
@@ -214,18 +247,33 @@ struct InputArgs {
     /// Optional delay in ms between commands in a `commands` batch (default 0, max 5000)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delay_ms: Option<u64>,
-    /// Coordinate space for pointer commands: `native` (default), `screenshot`, or `normalized` (`0.0..=1.0`)
+    /// Coordinate space for pointer commands: `native` (default), `screenshot`, `normalized` (`0.0..=1.0`), or `thousandths` (`0..1000`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coord_space: Option<String>,
     /// Wait up to this many ms for the screen to settle (32x18 max-cell diff + blank hold) after input
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wait_settle_ms: Option<u64>,
+    /// Settle timing preset: `default`, `fast`, or `page`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settle_preset: Option<String>,
+    /// Run quick settle detection between commands in a batch (default false)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settle_between_batch: Option<bool>,
     /// Return a post-action screenshot in the same tool call (defaults to true when `wait_settle_ms` or `screenshot_after_ms` is set)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     return_screenshot: Option<bool>,
     /// If set, `type` commands with char length >= threshold use clipboard+paste instead of key-by-key typing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paste_threshold: Option<usize>,
+    /// Optimistic concurrency guard: abort with 409 if remote frame_gen changed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    if_frame_gen: Option<u64>,
+    /// Send `\n` inside `type` text as `Shift+Return` instead of plain `Enter`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shift_enter_newlines: Option<bool>,
+    /// Reject repeated actions with 409 when LoopDetector reaches 3rd-strike Stop
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_on_loop_stop: Option<bool>,
     /// If set, sleep this many milliseconds after input and attach a fresh screenshot (compound click-and-screenshot)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     screenshot_after_ms: Option<u64>,
@@ -238,6 +286,7 @@ struct InputArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ClipboardArgs {
     /// Session id returned by `connect`
     id: String,
@@ -252,6 +301,7 @@ struct ClipboardArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct FileTransferArgs {
     /// Session id returned by `connect`
     id: String,
@@ -268,6 +318,28 @@ struct FileTransferArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WaitConditionArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// Natural-language yes/no condition evaluated against visible OCR text (e.g. "is a login prompt visible?")
+    condition: String,
+    /// Maximum seconds to wait before returning `matched: false` (default 15, max 120)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_s: Option<u64>,
+    /// Polling interval in milliseconds (default 500, min 200)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poll_ms: Option<u64>,
+    /// Optional crop region in native display pixels
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<CropArgs>,
+    /// Attach a final screenshot when done (default false to save vision tokens)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_screenshot: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RecordingArgs {
     /// Session id returned by `connect`
     id: String,
@@ -279,6 +351,7 @@ struct RecordingArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SwitchDisplayArgs {
     /// Session id returned by `connect`
     id: String,
@@ -287,6 +360,7 @@ struct SwitchDisplayArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct TerminalArgs {
     /// Session id returned by `connect`
     id: String,
@@ -310,6 +384,7 @@ struct TerminalArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SystemActionArgs {
     /// Session id (required for `lock_screen`, `ctrl_alt_del`, `restart`; omit for `wol`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +400,7 @@ struct SystemActionArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct WaitScreenChangeArgs {
     /// Session id returned by `connect`
     id: String,
@@ -421,26 +497,149 @@ impl Gateway {
             .map_err(|e| format!("cannot chmod 0600 {}: {e}", path.display()))?;
         tracing::info!(socket = %path.display(), "MCP Unix domain socket listening");
 
+        // Cap concurrent Unix socket peers so a runaway client cannot exhaust file descriptors.
+        let peer_limit = Arc::new(tokio::sync::Semaphore::new(32));
+
         loop {
             let (stream, _) = listener
                 .accept()
                 .await
                 .map_err(|e| format!("Unix socket accept failed: {e}"))?;
+            let Ok(permit) = peer_limit.clone().try_acquire_owned() else {
+                tracing::warn!("MCP Unix socket peer cap (32) reached; dropping connection");
+                drop(stream);
+                continue;
+            };
             let mgr = manager.clone();
-            let actor = default_actor.clone();
+            let default_actor = default_actor.clone();
             tokio::spawn(async move {
-                let gw = Gateway::with_actor(mgr, actor);
-                match serve_server(gw, stream).await {
-                    Ok(service) => {
-                        let _ = service.waiting().await;
+                let _permit = permit;
+                match authenticate_unix_peer(stream, &mgr, default_actor).await {
+                    Ok((stream, actor)) => {
+                        let gw = Gateway::with_actor(mgr, actor);
+                        match serve_server(gw, stream).await {
+                            Ok(service) => {
+                                let _ = service.waiting().await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "MCP Unix socket client error");
+                            }
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "MCP Unix socket client error");
+                    Err(reason) => {
+                        tracing::warn!(reason = %reason, "MCP Unix socket peer rejected");
                     }
                 }
             });
         }
     }
+}
+
+/// Optional first-line `AUTH <token>\n` handshake over Unix domain sockets (10s timeout, 1024-byte cap).
+/// If the peer starts directly with JSON-RPC (`{`), falls back to `default_actor` cleanly.
+#[cfg(unix)]
+async fn authenticate_unix_peer(
+    stream: tokio::net::UnixStream,
+    manager: &Manager,
+    default_actor: AgentIdentity,
+) -> Result<(tokio::io::Join<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf>, AgentIdentity), String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let peeked = tokio::time::timeout(Duration::from_secs(10), reader.fill_buf())
+        .await
+        .map_err(|_| "socket handshake timeout".to_string())?
+        .map_err(|e| format!("socket read error: {e}"))?;
+
+    if peeked.starts_with(b"AUTH ") {
+        let mut line = Vec::with_capacity(128);
+        let mut total = 0usize;
+        loop {
+            let buf = tokio::time::timeout(Duration::from_secs(10), reader.fill_buf())
+                .await
+                .map_err(|_| "AUTH line timeout".to_string())?
+                .map_err(|e| format!("AUTH read error: {e}"))?;
+            if buf.is_empty() {
+                return Err("EOF during AUTH handshake".into());
+            }
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                total += nl + 1;
+                if total > 1024 {
+                    return Err("AUTH line exceeds 1024 bytes".into());
+                }
+                line.extend_from_slice(&buf[..nl]);
+                reader.consume(nl + 1);
+                break;
+            }
+            total += buf.len();
+            if total > 1024 {
+                return Err("AUTH line exceeds 1024 bytes".into());
+            }
+            line.extend_from_slice(buf);
+            let n = buf.len();
+            reader.consume(n);
+        }
+        let text = String::from_utf8(line).map_err(|_| "AUTH line is not UTF-8".to_string())?;
+        let token = text.trim_end_matches('\r').strip_prefix("AUTH ").unwrap_or("").trim();
+        let Some(identity) = manager.policy().authenticate(token) else {
+            let _ = write_half.write_all(b"ERR unauthorized\n").await;
+            let _ = write_half.shutdown().await;
+            return Err("invalid Unix socket AUTH token".into());
+        };
+        write_half
+            .write_all(b"OK\n")
+            .await
+            .map_err(|e| format!("AUTH reply error: {e}"))?;
+        return Ok((tokio::io::join(reader, write_half), identity));
+    }
+
+    Ok((tokio::io::join(reader, write_half), default_actor))
+}
+
+/// Lightweight stdio-to-Unix-socket MCP relay (`rd-mcp --mcp-stdio <socket>`).
+/// Half-closes (`SHUT_WR`) the socket on stdin EOF so pending JSON-RPC replies drain cleanly.
+#[cfg(unix)]
+pub async fn relay_stdio_to_unix_socket(path: &std::path::Path) -> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .map_err(|e| format!("cannot connect to MCP Unix socket {}: {e}", path.display()))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut sock_reader = BufReader::new(read_half);
+
+    if let Ok(tok) = std::env::var("RDAI_TOKEN") {
+        let tok = tok.trim();
+        if !tok.is_empty() && crate::policy::valid_bearer_token(tok) {
+            write_half
+                .write_all(format!("AUTH {tok}\n").as_bytes())
+                .await
+                .map_err(|e| format!("socket AUTH write failed: {e}"))?;
+            let mut reply = String::new();
+            sock_reader
+                .read_line(&mut reply)
+                .await
+                .map_err(|e| format!("socket AUTH read failed: {e}"))?;
+            if !reply.starts_with("OK") {
+                return Err(format!("socket AUTH rejected: {}", reply.trim()));
+            }
+        }
+    }
+
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+
+    let to_sock = async move {
+        let _ = tokio::io::copy(&mut stdin, &mut write_half).await;
+        let _ = write_half.shutdown().await;
+    };
+    let from_sock = async move {
+        let _ = tokio::io::copy(&mut sock_reader, &mut stdout).await;
+        let _ = stdout.flush().await;
+    };
+    tokio::join!(to_sock, from_sock);
+    Ok(())
 }
 
 #[tool_router]
@@ -463,6 +662,17 @@ impl Gateway {
     async fn session_status(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_status(&a.id, &actor).await.map(ok))
+    }
+
+    #[tool(description = "Search or paginate a session's content-free action history (`query`, `before` seq cursor, `limit`)")]
+    async fn session_history(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionHistoryArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(
+            self.manager
+                .session_history_for(&a.id, a.query.as_deref(), a.before, a.limit.unwrap_or(20), &actor)
+                .await
+                .map(ok),
+        )
     }
 
     #[tool(description = "Capture the current screen as an image with optional resizing, cropping, grayscale, and format/quality compression")]
@@ -566,6 +776,12 @@ impl Gateway {
     async fn wait_for_screen_change(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<WaitScreenChangeArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_wait_screen_change(a, &actor).await)
+    }
+
+    #[tool(description = "Poll OCR text until the optional [decision_model] judges a natural-language yes/no condition to be true (requires decision_model enabled)")]
+    async fn wait_for_condition(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<WaitConditionArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_wait_condition(a, &actor).await)
     }
 
     #[tool(description = "Search the remote screen for UI text via OCR + fuzzy ranking, returning native pixel coordinates")]
@@ -737,11 +953,17 @@ impl Gateway {
         let return_screenshot = a
             .return_screenshot
             .unwrap_or(a.wait_settle_ms.is_some() || a.screenshot_after_ms.is_some());
+        let settle_preset = match a.settle_preset.as_deref() {
+            Some(s) => crate::image_util::SettlePreset::parse(s)?,
+            None => crate::image_util::SettlePreset::Default,
+        };
         let req = crate::agent_helpers::EnhancedInputRequest {
             commands,
             delay_ms: a.delay_ms.unwrap_or(0),
             coord_space,
             wait_settle_ms: a.wait_settle_ms,
+            settle_preset,
+            settle_between_batch: a.settle_between_batch.unwrap_or(false),
             screenshot_after_ms: a.screenshot_after_ms,
             return_screenshot,
             screenshot_opts: ScreenshotOptions {
@@ -750,6 +972,9 @@ impl Gateway {
                 ..Default::default()
             },
             paste_threshold: a.paste_threshold,
+            if_frame_gen: a.if_frame_gen,
+            shift_enter_newlines: a.shift_enter_newlines.unwrap_or(false),
+            block_on_loop_stop: a.block_on_loop_stop.unwrap_or(false),
         };
         let mut value = self
             .manager
@@ -815,6 +1040,51 @@ impl Gateway {
         Ok(tool_res)
     }
 
+    async fn do_wait_condition(
+        &self,
+        a: WaitConditionArgs,
+        actor: &AgentIdentity,
+    ) -> Result<CallToolResult, ApiError> {
+        let crop = match a.crop {
+            Some(c) => {
+                if c.width == 0 || c.height == 0 {
+                    return Err(ApiError::bad_request("crop width and height must be > 0"));
+                }
+                Some(CropRect {
+                    x: c.x,
+                    y: c.y,
+                    width: c.width,
+                    height: c.height,
+                })
+            }
+            None => None,
+        };
+        let mut value = self
+            .manager
+            .wait_for_condition_for(
+                &a.id,
+                &a.condition,
+                a.timeout_s.unwrap_or(15),
+                a.poll_ms.unwrap_or(500),
+                crop,
+                a.return_screenshot.unwrap_or(false),
+                ScreenshotOptions::default(),
+                actor,
+                Instant::now(),
+            )
+            .await?;
+        if let Some(shot) = value.as_object_mut().and_then(|o| o.remove("screenshot")) {
+            let (img_block, meta_text) = screenshot_blocks(&shot)?;
+            let mut res = CallToolResult::success(vec![
+                ContentBlock::text(format!("{value} {meta_text}")),
+                img_block,
+            ]);
+            res.structured_content = Some(value);
+            return Ok(res);
+        }
+        Ok(ok(value))
+    }
+
     async fn do_click_text(&self, a: ClickTextArgs, actor: &AgentIdentity) -> Result<CallToolResult, ApiError> {
         let return_screenshot = a.return_screenshot.unwrap_or(a.wait_settle_ms.is_some());
         let mut value = self
@@ -827,6 +1097,7 @@ impl Gateway {
                 a.min_score.unwrap_or(40),
                 a.case_sensitive.unwrap_or(false),
                 a.dry_run.unwrap_or(false),
+                a.if_frame_gen,
                 a.wait_settle_ms,
                 return_screenshot,
                 ScreenshotOptions::default(),
@@ -855,6 +1126,8 @@ impl Gateway {
                 a.mark,
                 a.cell.as_deref(),
                 a.button.as_deref().unwrap_or("left"),
+                a.allow_stale.unwrap_or(false),
+                a.if_frame_gen,
                 a.wait_settle_ms,
                 return_screenshot,
                 ScreenshotOptions::default(),

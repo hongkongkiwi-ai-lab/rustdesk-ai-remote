@@ -55,6 +55,8 @@ impl SessionRecorder {
         let frames_dir = dir.join("frames");
         fs::create_dir_all(&frames_dir)
             .map_err(|e| format!("cannot create recording directory {}: {e}", dir.display()))?;
+        set_private_dir_perms(&dir);
+        set_private_dir_perms(&frames_dir);
 
         let mut rec = SessionRecorder {
             meta,
@@ -141,7 +143,7 @@ impl SessionRecorder {
         self.frame_count += 1;
         let rel = format!("frames/{:04}.{ext}", self.frame_count);
         let path = self.dir.join(&rel);
-        if let Err(e) = fs::write(&path, &bytes) {
+        if let Err(e) = write_private_file(&path, &bytes) {
             tracing::warn!(path = %path.display(), error = %e, "recording: failed to save frame");
             return;
         }
@@ -220,7 +222,7 @@ impl SessionRecorder {
             obj.insert("kind".into(), json!(kind));
         }
         let path = self.dir.join("events.jsonl");
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = open_private_append(&path) {
             let _ = writeln!(f, "{details}");
         }
         self.events_log.push(details);
@@ -243,13 +245,13 @@ impl SessionRecorder {
             "video_mp4": self.video_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
         });
         if let Ok(text) = serde_json::to_string_pretty(&manifest) {
-            let _ = fs::write(self.dir.join("manifest.json"), format!("{text}\n"));
+            let _ = write_private_file(&self.dir.join("manifest.json"), format!("{text}\n").as_bytes());
         }
     }
 
     fn write_html_report(&self) -> Result<PathBuf, std::io::Error> {
         let path = self.dir.join("report.html");
-        let mut f = File::create(&path)?;
+        let mut f = create_private_file(&path)?;
         let title = format!("QA Recording — {} ({})", self.meta.session_id, self.meta.device.as_deref().unwrap_or(&self.meta.target_id));
         writeln!(
             f,
@@ -342,8 +344,62 @@ impl SessionRecorder {
             .status()
             .ok()?;
         let _ = fs::remove_file(&concat_path);
-        status.success().then_some(out_mp4)
+        if status.success() {
+            set_private_file_perms(&out_mp4);
+            Some(out_mp4)
+        } else {
+            None
+        }
     }
+}
+
+fn set_private_dir_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn set_private_file_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::create(path)
+    }
+}
+
+fn open_private_append(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut f = create_private_file(path)?;
+    f.write_all(data)
 }
 
 fn html_escape(s: &str) -> String {

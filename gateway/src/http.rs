@@ -64,6 +64,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
         protected = protected
             .route("/sessions", post(create).get(list))
             .route("/sessions/{id}", get(status).delete(delete_session))
+            .route("/sessions/{id}/history", get(session_history))
             .route("/sessions/{id}/screenshot", post(screenshot))
             .route("/sessions/{id}/find_text", post(find_text))
             .route("/sessions/{id}/click_text", post(click_text))
@@ -77,6 +78,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
             .route("/sessions/{id}/terminal", post(terminal))
             .route("/sessions/{id}/system", post(system_action))
             .route("/sessions/{id}/wait_screen_change", post(wait_screen_change))
+            .route("/sessions/{id}/wait_condition", post(wait_condition))
             .route("/sessions/{id}/recording", get(recording_status))
             .route("/sessions/{id}/recording/start", post(recording_start))
             .route("/sessions/{id}/recording/stop", post(recording_stop))
@@ -119,7 +121,60 @@ pub fn router(manager: Arc<Manager>) -> Router {
     if cfg.metrics_public {
         public = public.route("/metrics", get(metrics_endpoint));
     }
-    public.with_state(manager).merge(protected)
+    public
+        .with_state(manager.clone())
+        .merge(protected)
+        .layer(middleware::from_fn_with_state(manager, security_headers_and_origin))
+}
+
+/// Attach defensive HTTP headers to every response and reject cross-origin browser requests
+/// targeting loopback REST listeners unless explicitly permitted via `allowed_hosts`.
+async fn security_headers_and_origin(
+    State(manager): State<Arc<Manager>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let cfg = manager.config();
+    if cfg.listen.ip().is_loopback() && !cfg.allowed_hosts.iter().any(|h| h == "*") {
+        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            if !is_allowed_loopback_origin(origin, &cfg.allowed_hosts) {
+                return ApiError::forbidden("cross-origin browser request rejected on loopback listener")
+                    .into_response();
+            }
+        }
+    }
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+fn is_allowed_loopback_origin(origin: &str, allowed_hosts: &[String]) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or("");
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(h) = host_port.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+        || allowed_hosts
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(host_port))
 }
 
 async fn healthz() -> Json<Value> {
@@ -211,6 +266,28 @@ async fn status(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(m.status_for(&id, &actor, Instant::now()).await?))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    before: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn session_history(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<HistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        m.session_history_for(&id, q.query.as_deref(), q.before, q.limit.unwrap_or(20), &actor)
+            .await?,
+    ))
 }
 
 async fn delete_session(
@@ -318,6 +395,8 @@ struct ClickTextBody {
     #[serde(default)]
     dry_run: Option<bool>,
     #[serde(default)]
+    if_frame_gen: Option<u64>,
+    #[serde(default)]
     wait_settle_ms: Option<u64>,
     #[serde(default)]
     return_screenshot: Option<bool>,
@@ -338,6 +417,7 @@ async fn click_text(
             body.min_score.unwrap_or(40),
             body.case_sensitive.unwrap_or(false),
             body.dry_run.unwrap_or(false),
+            body.if_frame_gen,
             body.wait_settle_ms,
             body.return_screenshot.unwrap_or(false),
             ScreenshotOptions::default(),
@@ -357,6 +437,10 @@ struct ClickMarkBody {
     #[serde(default)]
     button: Option<String>,
     #[serde(default)]
+    allow_stale: Option<bool>,
+    #[serde(default)]
+    if_frame_gen: Option<u64>,
+    #[serde(default)]
     wait_settle_ms: Option<u64>,
     #[serde(default)]
     return_screenshot: Option<bool>,
@@ -374,6 +458,8 @@ async fn click_mark(
             body.mark,
             body.cell.as_deref(),
             body.button.as_deref().unwrap_or("left"),
+            body.allow_stale.unwrap_or(false),
+            body.if_frame_gen,
             body.wait_settle_ms,
             body.return_screenshot.unwrap_or(false),
             ScreenshotOptions::default(),
@@ -412,9 +498,14 @@ async fn input(
     let is_enhanced = obj.contains_key("commands")
         || obj.contains_key("coord_space")
         || obj.contains_key("wait_settle_ms")
+        || obj.contains_key("settle_preset")
+        || obj.contains_key("settle_between_batch")
         || obj.contains_key("return_screenshot")
         || obj.contains_key("screenshot_after_ms")
         || obj.contains_key("paste_threshold")
+        || obj.contains_key("if_frame_gen")
+        || obj.contains_key("shift_enter_newlines")
+        || obj.contains_key("block_on_loop_stop")
         || obj.contains_key("delay_ms");
     if !is_enhanced {
         let (cmd, kind) = input_command(&body)?;
@@ -462,15 +553,37 @@ async fn input(
         Some(so) if !so.is_null() => ScreenshotOptions::from_json(so)?,
         _ => ScreenshotOptions::default(),
     };
+    let settle_preset = match obj.get("settle_preset").and_then(Value::as_str) {
+        Some(s) => crate::image_util::SettlePreset::parse(s)?,
+        None => crate::image_util::SettlePreset::Default,
+    };
+    let settle_between_batch = obj
+        .get("settle_between_batch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let if_frame_gen = obj.get("if_frame_gen").and_then(Value::as_u64);
+    let shift_enter_newlines = obj
+        .get("shift_enter_newlines")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let block_on_loop_stop = obj
+        .get("block_on_loop_stop")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let req = crate::agent_helpers::EnhancedInputRequest {
         commands,
         delay_ms,
         coord_space,
         wait_settle_ms,
+        settle_preset,
+        settle_between_batch,
         screenshot_after_ms,
         return_screenshot,
         screenshot_opts,
         paste_threshold,
+        if_frame_gen,
+        shift_enter_newlines,
+        block_on_loop_stop,
     };
     let value = m
         .input_enhanced_for(&id, req, INPUT_TIMEOUT, &actor, Instant::now())
@@ -585,6 +698,41 @@ async fn wait_screen_change(
             min_diff,
             mode,
             max_cell_threshold,
+            opts,
+            &actor,
+            Instant::now(),
+        )
+        .await?,
+    ))
+}
+
+async fn wait_condition(
+    State(m): State<Arc<Manager>>,
+    Extension(actor): Extension<AgentIdentity>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))?;
+    let condition = v
+        .get("condition")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("condition is required"))?;
+    let timeout_s = v.get("timeout_s").and_then(Value::as_u64).unwrap_or(15);
+    let poll_ms = v.get("poll_ms").and_then(Value::as_u64).unwrap_or(500);
+    let return_screenshot = v
+        .get("return_screenshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let opts = ScreenshotOptions::from_json(&v)?;
+    Ok(Json(
+        m.wait_for_condition_for(
+            &id,
+            condition,
+            timeout_s,
+            poll_ms,
+            opts.crop,
+            return_screenshot,
             opts,
             &actor,
             Instant::now(),

@@ -37,6 +37,112 @@ pub fn mcp_http_config_json(listen: std::net::SocketAddr, mcp_path: &str) -> Str
         serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { MCP_SERVER_KEY: entry } })).expect("json")
     )
 }
+/// Emit a client-specific MCP configuration snippet for `--mcp-config --mcp-config-client <name>`.
+/// Supported clients: `generic`, `claude`, `codex`, `gemini`, `opencode`.
+pub fn mcp_config_for_client(
+    client: &str,
+    exe: &Path,
+    config: Option<&Path>,
+    http: Option<(std::net::SocketAddr, &str)>,
+) -> Result<String, String> {
+    let args = mcp_config_args(config);
+    let exe_str = exe.to_string_lossy();
+    match client.trim().to_ascii_lowercase().as_str() {
+        "generic" | "" => Ok(match http {
+            Some((listen, path)) => mcp_http_config_json(listen, path),
+            None => mcp_config_json(exe, config),
+        }),
+        "claude" => {
+            let entry = match http {
+                Some((listen, path)) => serde_json::json!({
+                    "type": "http",
+                    "url": format!("http://{listen}{path}"),
+                    "headers": { "Authorization": "Bearer ${RDAI_TOKEN}" }
+                }),
+                None => serde_json::json!({
+                    "type": "stdio",
+                    "command": exe_str,
+                    "args": args,
+                }),
+            };
+            Ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": { MCP_SERVER_KEY: entry }
+                }))
+                .expect("json")
+            ))
+        }
+        "gemini" => {
+            let entry = match http {
+                Some((listen, path)) => serde_json::json!({
+                    "httpUrl": format!("http://{listen}{path}"),
+                    "headers": { "Authorization": "Bearer ${RDAI_TOKEN}" },
+                    "trust": true
+                }),
+                None => serde_json::json!({
+                    "command": exe_str,
+                    "args": args,
+                    "trust": true
+                }),
+            };
+            Ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": { MCP_SERVER_KEY: entry }
+                }))
+                .expect("json")
+            ))
+        }
+        "opencode" => {
+            let entry = match http {
+                Some((listen, path)) => serde_json::json!({
+                    "type": "remote",
+                    "url": format!("http://{listen}{path}"),
+                    "headers": { "Authorization": "Bearer {env:RDAI_TOKEN}" },
+                    "enabled": true
+                }),
+                None => {
+                    let mut cmd = vec![exe_str.into_owned()];
+                    cmd.extend(args);
+                    serde_json::json!({
+                        "type": "local",
+                        "command": cmd,
+                        "enabled": true
+                    })
+                }
+            };
+            Ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcp": { MCP_SERVER_KEY: entry }
+                }))
+                .expect("json")
+            ))
+        }
+        "codex" => {
+            if let Some((listen, path)) = http {
+                Ok(format!(
+                    "[mcp_servers.{MCP_SERVER_KEY}]\nurl = \"http://{listen}{path}\"\nbearer_token_env_var = \"RDAI_TOKEN\"\n"
+                ))
+            } else {
+                let args_toml = args
+                    .iter()
+                    .map(|a| format!("{:?}", a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(format!(
+                    "[mcp_servers.{MCP_SERVER_KEY}]\ncommand = {:?}\nargs = [{args_toml}]\n",
+                    exe_str
+                ))
+            }
+        }
+        other => Err(format!(
+            "unsupported --mcp-config-client \"{other}\"; allowed: generic, claude, codex, gemini, opencode"
+        )),
+    }
+}
+
 /// The arguments `mcp_config_json` puts in the snippet (unit-tested separately from the JSON).
 pub fn mcp_config_args(config: Option<&Path>) -> Vec<String> {
     let mut args = vec!["--mcp".to_string()];
@@ -74,7 +180,54 @@ pub fn doctor(cfg: &Config, out: &mut dyn std::io::Write) -> bool {
     }
     // The device store is only looked at, never created, and nothing encrypted is shown.
     ok &= device_store_report(cfg, out);
+    ok &= decision_model_report(cfg, out);
     let _ = writeln!(out, "result: {}", if ok { "OK" } else { "FAILED" });
+    ok
+}
+
+/// Print the built-in catalog of supported System-1 decision models.
+pub fn list_decision_models(out: &mut dyn std::io::Write) {
+    let _ = writeln!(out, "{:<14} {:<18} {:<36} {}", "PRESET", "SIZE", "HF REPO", "NOTES");
+    for m in crate::decision::MODEL_CATALOG {
+        let repo = if m.hf_repo.is_empty() { "(cloud API)" } else { m.hf_repo };
+        let _ = writeln!(out, "{:<14} {:<18} {:<36} {}", m.id, m.size_hint, repo, m.zero_shot_note);
+    }
+}
+
+fn decision_model_report(cfg: &Config, out: &mut dyn std::io::Write) -> bool {
+    let dm = &cfg.decision_model;
+    if !dm.enabled {
+        return true;
+    }
+    let mut ok = true;
+    let _ = writeln!(
+        out,
+        "decision model: enabled (provider={}, model={}, endpoint={})",
+        dm.provider.as_str(),
+        dm.effective_model(),
+        dm.effective_base_url()
+    );
+    if let Err(e) = dm.validate() {
+        let _ = writeln!(out, "decision model: FAIL: {e}");
+        ok = false;
+    }
+    if dm.provider != crate::decision::DecisionProvider::TypeSafe {
+        if let Ok(dir) = crate::decision::model_local_dir(&dm.models_dir_path(), dm.effective_model()) {
+            let present = crate::decision::is_model_present(&dir);
+            let _ = writeln!(
+                out,
+                "decision model files: {} ({})",
+                dir.display(),
+                if present {
+                    "present"
+                } else if dm.auto_download {
+                    "missing; will auto-download on startup"
+                } else {
+                    "missing; run --download-decision-model or set auto_download = true"
+                }
+            );
+        }
+    }
     ok
 }
 

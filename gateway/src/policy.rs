@@ -233,9 +233,10 @@ impl AgentIdentity {
         if p.blocked_hotkeys.is_empty() {
             return Ok(());
         }
-        if let Some(combo) = extract_hotkey_combo(command) {
+        if let Some(combo_parts) = extract_hotkey_parts(command) {
             for blocked in &p.blocked_hotkeys {
-                if normalize_combo(blocked) == combo {
+                let blocked_parts = normalize_combo_parts(blocked);
+                if !blocked_parts.is_empty() && blocked_parts.iter().all(|b| combo_parts.contains(b)) {
                     return Err(ApiError::forbidden(format!(
                         "hotkey '{blocked}' is blocked by agent '{}' policy",
                         p.name
@@ -335,15 +336,73 @@ impl InputRateLimiter {
     }
 }
 
+/// Maximum response bytes accepted from an approval webhook (64 KiB).
+const APPROVAL_WEBHOOK_MAX_BYTES: usize = 64 * 1024;
+
+/// Validate that a bearer token contains only printable ASCII (`33..=126`, no CR/LF/whitespace).
+pub fn valid_bearer_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| (33..=126).contains(&b))
+}
+
+/// Validate an outbound webhook URL (strict `http://` or `https://`, no control chars/whitespace/backslashes/userinfo).
+pub fn validate_webhook_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "approval_webhook must start with http:// or https://".to_string())?;
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return Err("approval_webhook must not contain whitespace, control characters, or backslashes".into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("approval_webhook must have a valid host without embedded credentials".into());
+    }
+    let host = if let Some(h) = authority.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("approval_webhook host must not be empty".into());
+    }
+    Ok(())
+}
+
+/// Read an HTTP response body up to `max_bytes`, failing if exceeded.
+pub(crate) async fn read_capped_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("response size {len} exceeds cap of {max_bytes} bytes"));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("response read error: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds cap of {max_bytes} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Call an approval webhook before allowing a sensitive action (`{"approved": true}` required).
+/// Redirects and environment proxies are disabled and the response body is capped at 64 KiB.
 pub async fn check_approval_webhook(
     webhook_url: &str,
     actor: &AgentIdentity,
     action: &str,
     detail: Value,
 ) -> Result<(), ApiError> {
+    validate_webhook_url(webhook_url)
+        .map_err(|e| ApiError::forbidden(format!("invalid approval webhook URL: {e}")))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| ApiError::internal(format!("approval client error: {e}")))?;
     let payload = json!({
@@ -363,9 +422,10 @@ pub async fn check_approval_webhook(
             resp.status()
         )));
     }
-    let body: Value = resp
-        .json()
+    let bytes = read_capped_bytes(resp, APPROVAL_WEBHOOK_MAX_BYTES)
         .await
+        .map_err(|e| ApiError::forbidden(format!("approval webhook response rejected: {e}")))?;
+    let body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::forbidden("approval webhook returned invalid JSON"))?;
     if body.get("approved").and_then(Value::as_bool) == Some(true) {
         Ok(())
@@ -381,7 +441,7 @@ pub async fn check_approval_webhook(
 fn normalize_key_token(s: &str) -> String {
     match s.trim().to_ascii_lowercase().as_str() {
         "control" | "rctrl" | "rcontrol" => "ctrl".into(),
-        "menu" | "ralt" => "alt".into(),
+        "menu" | "ralt" | "opt" | "option" => "alt".into(),
         "rshift" => "shift".into(),
         "super" | "cmd" | "command" | "win" | "rwin" => "meta".into(),
         "del" => "delete".into(),
@@ -391,7 +451,7 @@ fn normalize_key_token(s: &str) -> String {
     }
 }
 
-fn normalize_combo(combo: &str) -> String {
+fn normalize_combo_parts(combo: &str) -> Vec<String> {
     let mut parts: Vec<String> = combo
         .split('+')
         .map(normalize_key_token)
@@ -399,10 +459,10 @@ fn normalize_combo(combo: &str) -> String {
         .collect();
     parts.sort();
     parts.dedup();
-    parts.join("+")
+    parts
 }
 
-fn extract_hotkey_combo(command: &Value) -> Option<String> {
+fn extract_hotkey_parts(command: &Value) -> Option<Vec<String>> {
     let obj = command.as_object()?;
     let kind = obj.get("type")?.as_str()?;
     match kind {
@@ -416,11 +476,19 @@ fn extract_hotkey_combo(command: &Value) -> Option<String> {
             parts.push(normalize_key_token(key));
             parts.sort();
             parts.dedup();
-            Some(parts.join("+"))
+            Some(parts)
         }
         "key" | "keydown" | "keypress" => {
             let key = obj.get("key")?.as_str()?;
-            Some(normalize_key_token(key))
+            let mut parts: Vec<String> = obj
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(normalize_key_token).collect())
+                .unwrap_or_default();
+            parts.push(normalize_key_token(key));
+            parts.sort();
+            parts.dedup();
+            Some(parts)
         }
         _ => None,
     }
@@ -470,6 +538,9 @@ impl PolicyRegistry {
             } else {
                 None
             };
+            if let Some(url) = c.approval_webhook.as_deref() {
+                validate_webhook_url(url).map_err(|e| format!("agent '{name}': {e}"))?;
+            }
             agents.push(ResolvedAgent {
                 policy: Arc::new(AgentPolicy {
                     name: name.to_string(),
@@ -674,8 +745,16 @@ mod tests {
         assert!(qa.can_terminal().is_err());
         assert!(qa.can_system_actions().is_err());
         assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "del", "modifiers": ["ctrl", "alt"]})).is_err());
+        // Superset modifiers must also be blocked (cannot bypass ctrl+alt+delete with extra shift).
+        assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "del", "modifiers": ["ctrl", "alt", "shift"]})).is_err());
         assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "f4", "modifiers": ["alt"]})).is_err());
         assert!(qa.check_input_guardrails(&json!({"type": "hotkey", "key": "c", "modifiers": ["ctrl"]})).is_ok());
+        assert!(valid_bearer_token("abc-123_XYZ.token"));
+        assert!(!valid_bearer_token("bad\r\ntoken"));
+        assert!(!valid_bearer_token("bad token"));
+        assert!(validate_webhook_url("https://hooks.example.com/approve").is_ok());
+        assert!(validate_webhook_url("ftp://hooks.example.com/approve").is_err());
+        assert!(validate_webhook_url("https://user:pass@hooks.example.com/approve").is_err());
         let rl = InputRateLimiter::default();
         let now = Instant::now();
         assert!(rl.check(&qa, now).is_ok());

@@ -51,6 +51,7 @@ impl RustDeskApiClient {
         }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("cannot initialize HTTP client: {e}"))?;
         Ok(Self {
@@ -64,8 +65,20 @@ impl RustDeskApiClient {
         &self.base_url
     }
 
+    /// Fire-and-forget connection warm-up so DNS/TCP/TLS are ready before the first request.
+    pub fn warm_up(&self) {
+        let http = self.http.clone();
+        let url = format!("{}/", self.base_url);
+        tokio::spawn(async move {
+            let _ = http.head(&url).timeout(Duration::from_secs(2)).send().await;
+        });
+    }
+
     /// Validate a RustDesk Pro / `rustdesk-api` bearer token via `/api/currentUser`.
     pub async fn authenticate(&self, access_token: &str) -> Option<RustDeskApiUser> {
+        if !crate::policy::valid_bearer_token(access_token) {
+            return None;
+        }
         let key = sha256_bytes(access_token.as_bytes());
         let now = Instant::now();
         if let Ok(cache) = self.cache.lock() {
@@ -88,7 +101,8 @@ impl RustDeskApiClient {
 
         let user = match res {
             Some(resp) if resp.status().is_success() => {
-                let body: Value = resp.json().await.ok()?;
+                let bytes = crate::policy::read_capped_bytes(resp, 1024 * 1024).await.ok()?;
+                let body: Value = serde_json::from_slice(&bytes).ok()?;
                 let name = body
                     .get("name")
                     .or_else(|| body.get("username"))
@@ -115,6 +129,9 @@ impl RustDeskApiClient {
 
     /// Fetch the caller's address book peers from `/api/ab`.
     pub async fn list_address_book(&self, access_token: &str) -> Result<Vec<AddressBookPeer>, String> {
+        if !crate::policy::valid_bearer_token(access_token) {
+            return Err("invalid bearer token format".into());
+        }
         let url = format!("{}/api/ab", self.base_url);
         let resp = self
             .http
@@ -126,9 +143,10 @@ impl RustDeskApiClient {
         if !resp.status().is_success() {
             return Err(format!("rustdesk-api /api/ab returned HTTP {}", resp.status()));
         }
-        let body: Value = resp
-            .json()
+        let bytes = crate::policy::read_capped_bytes(resp, 4 * 1024 * 1024)
             .await
+            .map_err(|e| format!("rustdesk-api /api/ab response too large: {e}"))?;
+        let body: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("rustdesk-api /api/ab invalid JSON: {e}"))?;
         // RustDesk Pro returns `{"data": "{\"peers\":[...]}"}` (stringified JSON) or `{"peers":[...]}`.
         let parsed = match body.get("data").and_then(Value::as_str) {

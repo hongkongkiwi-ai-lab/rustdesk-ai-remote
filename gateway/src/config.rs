@@ -83,6 +83,14 @@ pub struct Config {
     #[arg(long, conflicts_with_all = ["mcp", "http", "doctor"])]
     pub mcp_config: bool,
 
+    /// Target CLI format for `--mcp-config`: `generic` (default), `claude`, `codex`, `gemini`, `opencode`.
+    #[arg(long, value_name = "CLIENT")]
+    pub mcp_config_client: Option<String>,
+
+    /// Relay MCP JSON-RPC on stdin/stdout to a running `--mcp-socket <PATH>` daemon and exit on EOF.
+    #[arg(long, value_name = "SOCKET", conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config", "doctor", "self_update"])]
+    pub mcp_stdio: Option<PathBuf>,
+
     /// Check this installation (version, client binary) and exit. Non-zero when something is wrong.
     #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config", "self_update"])]
     pub doctor: bool,
@@ -111,6 +119,14 @@ pub struct Config {
     /// Override the release metadata base URL used by `--self-update`.
     #[arg(long)]
     pub update_url: Option<String>,
+
+    /// Install directly from a local `.tar.gz` archive instead of downloading (with `--self-update`).
+    #[arg(long, value_name = "TARBALL")]
+    pub self_update_from: Option<PathBuf>,
+
+    /// Override the destination installation directory for `--self-update`.
+    #[arg(long, value_name = "DIR")]
+    pub install_to: Option<PathBuf>,
 
     /// Serve the tools over MCP on stdio instead of HTTP. No token is needed; `--listen` is unused.
     #[arg(long, conflicts_with = "mcp_http")]
@@ -271,9 +287,46 @@ pub struct Config {
     #[arg(long)]
     pub approval_webhook: Option<String>,
 
+    /// Print the built-in catalog of supported System-1 decision models (cloud & local) and exit.
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config", "doctor", "self_update"])]
+    pub list_decision_models: bool,
+
+    /// Download a local decision model preset (e.g. `kev-0.8b`, `bonsai-4b`) or HuggingFace `owner/repo`
+    /// into `--decision-models-dir` and exit.
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config", "doctor", "self_update", "list_decision_models"])]
+    pub download_decision_model: Option<String>,
+
+    /// Enable the optional System-1 decision model backend (`typesafe`, `local`, or `openai`).
+    #[arg(long)]
+    pub decision_model_provider: Option<String>,
+
+    /// Model preset or ID for the optional decision model (e.g. `jev-latest`, `kev-0.8b`, `kev-4b`, `bonsai-4b`).
+    #[arg(long)]
+    pub decision_model_name: Option<String>,
+
+    /// Override HTTP endpoint URL for the optional decision model.
+    #[arg(long)]
+    pub decision_model_url: Option<String>,
+
+    /// Automatically download missing local decision model weights into `--decision-models-dir` on startup.
+    #[arg(long)]
+    pub decision_model_auto_download: bool,
+
+    /// Directory where downloaded local decision models are stored (default `~/.local/share/rd-mcp/models`).
+    #[arg(long)]
+    pub decision_models_dir: Option<PathBuf>,
+
+    /// Enable semantic safety gating via the decision model for sensitive actions (`terminal`, `file_transfer`, `system_action`).
+    #[arg(long)]
+    pub decision_model_safety_gate: bool,
+
     /// Per-agent ACL policies loaded from `[[agents]]` in the `--config` TOML file.
     #[arg(skip)]
     pub agents: Vec<crate::policy::AgentConfig>,
+
+    /// Resolved optional `[decision_model]` configuration (TOML + CLI overrides).
+    #[arg(skip)]
+    pub decision_model: crate::decision::DecisionModelConfig,
 }
 
 impl Config {
@@ -373,6 +426,7 @@ struct FileConfig {
     approval_webhook: Option<String>,
     #[serde(default)]
     agents: Vec<crate::policy::AgentConfig>,
+    decision_model: Option<crate::decision::DecisionModelConfig>,
 }
 
 /// `[server]` in the config file: device-level RustDesk settings.
@@ -398,6 +452,7 @@ impl Config {
         let mut cfg = Config::from_arg_matches(&matches).map_err(|e| e.to_string())?;
         let from_cli = |name: &str| matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
         let Some(path) = cfg.config.clone() else {
+            cfg.apply_decision_cli_overrides(&from_cli)?;
             cfg.apply_default_client_command()?;
             cfg.check_client_command()?;
             cfg.validate_extra()?;
@@ -412,6 +467,7 @@ impl Config {
             return Err(format!("--config {}: [server] key contains a NUL byte", path.display()));
         }
         cfg.apply_file(file, &from_cli);
+        cfg.apply_decision_cli_overrides(&from_cli)?;
         cfg.ws_ports().map_err(|e| format!("--config {}: {e}", path.display()))?;
         cfg.apply_default_client_command()?;
         cfg.check_client_command()?;
@@ -434,8 +490,39 @@ impl Config {
         if let Some(url) = self.rustdesk_api_url.as_deref() {
             crate::rustdesk_api::RustDeskApiClient::new(url)?;
         }
+        if let Some(url) = self.approval_webhook.as_deref() {
+            crate::policy::validate_webhook_url(url)?;
+        }
         // Validate agent configs early so startup fails cleanly on bad TOML policies.
         crate::policy::PolicyRegistry::build(&self.token, &self.agents)?;
+        if !self.list_decision_models && self.download_decision_model.is_none() {
+            self.decision_model.validate()?;
+        }
+        Ok(())
+    }
+
+    fn apply_decision_cli_overrides(&mut self, from_cli: &impl Fn(&str) -> bool) -> Result<(), String> {
+        if let Some(p) = self.decision_model_provider.as_deref() {
+            self.decision_model.provider = crate::decision::DecisionProvider::parse(p)?;
+            self.decision_model.enabled = true;
+        }
+        if let Some(m) = self.decision_model_name.clone() {
+            self.decision_model.model = Some(m);
+            self.decision_model.enabled = true;
+        }
+        if let Some(u) = self.decision_model_url.clone() {
+            self.decision_model.base_url = Some(u);
+            self.decision_model.enabled = true;
+        }
+        if from_cli("decision_model_auto_download") {
+            self.decision_model.auto_download = self.decision_model_auto_download;
+        }
+        if let Some(d) = self.decision_models_dir.clone() {
+            self.decision_model.models_dir = Some(d);
+        }
+        if from_cli("decision_model_safety_gate") {
+            self.decision_model.safety_gate = self.decision_model_safety_gate;
+        }
         Ok(())
     }
 
@@ -566,6 +653,9 @@ impl Config {
         }
         if !file.agents.is_empty() {
             self.agents = file.agents;
+        }
+        if let Some(dm) = file.decision_model {
+            self.decision_model = dm;
         }
     }
 

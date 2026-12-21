@@ -285,6 +285,25 @@ impl ScreenshotOptions {
     }
 }
 
+/// Maximum pixel count permitted before decoding an untrusted image (20 megapixels).
+pub const MAX_DECODE_PIXELS: u64 = 20_000_000;
+
+/// Decode an image after verifying its header dimensions do not exceed [`MAX_DECODE_PIXELS`].
+pub fn decode_image_bounded(raw: &[u8]) -> Result<image::DynamicImage, ApiError> {
+    let reader = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| ApiError::internal(format!("failed to inspect image header: {e}")))?;
+    if let Ok((w, h)) = reader.into_dimensions() {
+        let pixels = (w as u64).saturating_mul(h as u64);
+        if pixels > MAX_DECODE_PIXELS {
+            return Err(ApiError::bad_request(format!(
+                "image dimensions {w}x{h} ({pixels} px) exceed maximum allowed {MAX_DECODE_PIXELS} px"
+            )));
+        }
+    }
+    image::load_from_memory(raw)
+        .map_err(|e| ApiError::internal(format!("failed to decode image: {e}")))
+}
 /// Apply gateway-side crop / grayscale / resize / overlays / compression to a client screenshot reply.
 /// If no post-processing is needed, returns the client reply untouched (zero overhead).
 pub fn postprocess_reply(reply: Value, opts: &ScreenshotOptions) -> Result<Value, ApiError> {
@@ -311,8 +330,7 @@ pub fn postprocess_reply_with_marks(
     let raw = STANDARD
         .decode(data_b64)
         .map_err(|e| ApiError::internal(format!("invalid base64 from client: {e}")))?;
-    let mut img = image::load_from_memory(&raw)
-        .map_err(|e| ApiError::internal(format!("failed to decode client screenshot: {e}")))?;
+    let mut img = decode_image_bounded(&raw)?;
 
     if let Some(c) = opts.crop {
         let iw = img.width();
@@ -377,7 +395,7 @@ pub fn postprocess_reply_with_marks(
     match out_fmt {
         ImageFormatKind::Jpeg => {
             let rgb = img.to_rgb8();
-            let quality = opts.quality.unwrap_or(80);
+            let quality = opts.quality.unwrap_or(65);
             let mut enc = JpegEncoder::new_with_quality(&mut out_bytes, quality);
             enc.encode_image(&rgb)
                 .map_err(|e| ApiError::internal(format!("JPEG encode failed: {e}")))?;
@@ -440,12 +458,10 @@ pub fn frame_diff_percent(a_b64: &str, b_b64: &str) -> Result<f64, ApiError> {
     let b_raw = STANDARD
         .decode(b_b64)
         .map_err(|e| ApiError::internal(format!("diff base64 b: {e}")))?;
-    let a_img = image::load_from_memory(&a_raw)
-        .map_err(|e| ApiError::internal(format!("diff decode a: {e}")))?
+    let a_img = decode_image_bounded(&a_raw)?
         .resize_exact(160, 90, FilterType::Nearest)
         .to_luma8();
-    let b_img = image::load_from_memory(&b_raw)
-        .map_err(|e| ApiError::internal(format!("diff decode b: {e}")))?
+    let b_img = decode_image_bounded(&b_raw)?
         .resize_exact(160, 90, FilterType::Nearest)
         .to_luma8();
     let sum: u64 = a_img
@@ -467,8 +483,7 @@ pub fn signature_32x18(b64_img: &str) -> Result<Vec<u8>, ApiError> {
     let raw = STANDARD
         .decode(b64_img)
         .map_err(|e| ApiError::internal(format!("sig base64: {e}")))?;
-    let img = image::load_from_memory(&raw)
-        .map_err(|e| ApiError::internal(format!("sig decode: {e}")))?
+    let img = decode_image_bounded(&raw)?
         .resize_exact(SIG_WIDTH, SIG_HEIGHT, FilterType::Nearest)
         .to_luma8();
     Ok(img.into_raw())
@@ -483,14 +498,52 @@ pub fn max_cell_diff(a: &[u8], b: &[u8]) -> u8 {
     a.iter().zip(b.iter()).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
 }
 
-/// True when a 32x18 signature is essentially uniform (solid white/black mid-paint frame).
+/// True when a 32x18 signature is predominantly uniform (mid-paint white/dark viewport):
+/// uses a histogram sliding window of width 13 (`±6` luma around any center) and returns true
+/// when at least 60% of cells fall inside that band. This catches unpainted browser viewports
+/// even when OS taskbars or window titlebars are visible.
 pub fn is_blank_signature(sig: &[u8]) -> bool {
     if sig.is_empty() {
         return true;
     }
-    let min = *sig.iter().min().unwrap_or(&0);
-    let max = *sig.iter().max().unwrap_or(&0);
-    max.saturating_sub(min) <= 6
+    let mut hist = [0usize; 256];
+    for &v in sig {
+        hist[v as usize] += 1;
+    }
+    let threshold = (sig.len() * 60).div_ceil(100);
+    let mut window: usize = hist[..=12].iter().sum();
+    if window >= threshold {
+        return true;
+    }
+    for hi in 13..256 {
+        window = window + hist[hi] - hist[hi - 13];
+        if window >= threshold {
+            return true;
+        }
+    }
+    false
+}
+
+/// Timing preset for [`SettleDetector`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettlePreset {
+    #[default]
+    Default,
+    Fast,
+    Page,
+}
+
+impl SettlePreset {
+    pub fn parse(s: &str) -> Result<Self, ApiError> {
+        match s {
+            "default" => Ok(Self::Default),
+            "fast" => Ok(Self::Fast),
+            "page" => Ok(Self::Page),
+            other => Err(ApiError::bad_request(format!(
+                "invalid settle_preset \"{other}\"; allowed: default, fast, page"
+            ))),
+        }
+    }
 }
 
 /// Decides when the remote screen has visually settled after an action:
@@ -511,12 +564,21 @@ pub struct SettleDetector {
 
 impl SettleDetector {
     pub fn new(max_wait: Duration) -> Self {
+        Self::with_preset(max_wait, SettlePreset::Default)
+    }
+
+    pub fn with_preset(max_wait: Duration, preset: SettlePreset) -> Self {
         let max_wait = max_wait.clamp(Duration::from_millis(100), Duration::from_secs(30));
+        let (min_ms, quiet_ms, blank_ms) = match preset {
+            SettlePreset::Default => (80, 200, 800),
+            SettlePreset::Fast => (50, 60, 400),
+            SettlePreset::Page => (150, 300, 1500),
+        };
         Self {
-            min_wait: Duration::from_millis(80).min(max_wait),
+            min_wait: Duration::from_millis(min_ms).min(max_wait),
             max_wait,
-            quiet_window: Duration::from_millis(200).min(max_wait),
-            blank_window: Duration::from_millis(800).min(max_wait),
+            quiet_window: Duration::from_millis(quiet_ms).min(max_wait),
+            blank_window: Duration::from_millis(blank_ms).min(max_wait),
             change_threshold: 12,
             last_sig: None,
             stable_since: None,
@@ -845,9 +907,21 @@ mod tests {
     fn signature_max_cell_diff_blank_and_settle_detector() {
         let black = vec![0u8; (SIG_WIDTH * SIG_HEIGHT) as usize];
         assert!(is_blank_signature(&black));
+        // Unpainted white viewport with a dark bottom taskbar (~11% of cells) is still blank.
+        let mut blank_with_taskbar = vec![250u8; (SIG_WIDTH * SIG_HEIGHT) as usize];
+        for cell in blank_with_taskbar.iter_mut().take(64) {
+            *cell = 20;
+        }
+        assert!(is_blank_signature(&blank_with_taskbar));
+
+        // A textured screen with spread luminance values is NOT blank.
+        let textured: Vec<u8> = (0..(SIG_WIDTH * SIG_HEIGHT) as usize)
+            .map(|i| ((i * 37) % 256) as u8)
+            .collect();
+        assert!(!is_blank_signature(&textured));
+
         let mut popup = black.clone();
         popup[42] = 200; // tiny 1-cell popup
-        assert!(!is_blank_signature(&popup));
         assert_eq!(max_cell_diff(&black, &popup), 200);
 
         let mut det = SettleDetector::new(Duration::from_millis(2000));
@@ -856,16 +930,16 @@ mod tests {
         det.blank_window = Duration::from_millis(600);
 
         // Blank frame holds for blank_window (600ms), not quiet_window (200ms).
-        assert!(!det.observe(Duration::from_millis(0), &black));
-        assert!(!det.observe(Duration::from_millis(300), &black));
-        assert!(det.observe(Duration::from_millis(650), &black));
+        assert!(!det.observe(Duration::from_millis(0), &blank_with_taskbar));
+        assert!(!det.observe(Duration::from_millis(300), &blank_with_taskbar));
+        assert!(det.observe(Duration::from_millis(650), &blank_with_taskbar));
 
         // Non-blank frame settles after quiet_window (200ms).
         let mut det2 = SettleDetector::new(Duration::from_millis(2000));
         det2.min_wait = Duration::from_millis(100);
         det2.quiet_window = Duration::from_millis(200);
-        assert!(!det2.observe(Duration::from_millis(0), &popup));
-        assert!(!det2.observe(Duration::from_millis(150), &popup));
-        assert!(det2.observe(Duration::from_millis(220), &popup));
+        assert!(!det2.observe(Duration::from_millis(0), &textured));
+        assert!(!det2.observe(Duration::from_millis(150), &textured));
+        assert!(det2.observe(Duration::from_millis(220), &textured));
     }
 }

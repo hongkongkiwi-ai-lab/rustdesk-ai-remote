@@ -35,6 +35,7 @@ use crate::config::{
     expand_command, is_direct_ip, normalize_server, validate_server, validate_target_id, Config,
     LaunchSpec, PASSWORD_STDIN_FLAG,
 };
+use crate::decision::{DecisionClient, SafetyVerdict};
 use crate::devices::{self, DeviceError};
 use crate::error::ApiError;
 use crate::image_util::{self, ScreenshotOptions};
@@ -236,12 +237,19 @@ struct SessionFastState {
     native_dims: Option<(u32, u32)>,
     last_shot_dims: Option<(u32, u32)>,
     last_shot_sig: Option<Vec<u8>>,
+    last_frame_gen: u64,
     shot_cache: Option<(image_util::ScreenshotCacheKey, Value)>,
     loop_detector: LoopDetector,
     last_marks: Vec<OcrMark>,
+    last_marks_frame_gen: u64,
     last_grid_dims: Option<(u32, u32)>,
+    consecutive_wait_ms: u64,
+    action_seq: u64,
     action_history: VecDeque<ActionHistoryEntry>,
+    full_history: VecDeque<(u64, ActionHistoryEntry)>,
 }
+
+const MAX_FULL_HISTORY: usize = 500;
 
 /// One live session: its record, QA recorder, fast-path state, plus the channel to its supervisor.
 pub struct Session {
@@ -343,6 +351,7 @@ pub struct Manager {
     state_store: Arc<SessionStateStore>,
     step_tracer: Option<Arc<StepTracer>>,
     rustdesk_api: Option<RustDeskApiClient>,
+    decision: Option<DecisionClient>,
     ports: Arc<PortAllocator>,
     next_id: AtomicU64,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -356,6 +365,7 @@ impl Manager {
             Some(url) => Some(RustDeskApiClient::new(url)?),
             None => None,
         };
+        let decision = DecisionClient::from_config(&cfg.decision_model)?;
         let state_store = Arc::new(SessionStateStore::load(cfg.sessions_state_file.clone()));
         let step_tracer = cfg.step_trace.clone().map(|p| Arc::new(StepTracer::new(p)));
         Ok(Manager {
@@ -366,6 +376,7 @@ impl Manager {
             state_store,
             step_tracer,
             rustdesk_api,
+            decision,
             ports: Arc::new(PortAllocator::new(ws_ports)),
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
@@ -386,6 +397,66 @@ impl Manager {
 
     pub fn rustdesk_api(&self) -> Option<&RustDeskApiClient> {
         self.rustdesk_api.as_ref()
+    }
+
+    pub fn decision_client(&self) -> Option<&DecisionClient> {
+        self.decision.as_ref()
+    }
+
+    /// Optional semantic safety gate powered by `[decision_model]` (`safety_gate = true`).
+    /// Returns `Ok(true)` if the model already escalated and approved via webhook, `Ok(false)` to
+    /// proceed with normal flow, or `Err(ApiError::forbidden)` when denied.
+    async fn check_decision_safety_gate(
+        &self,
+        actor: &AgentIdentity,
+        action: &str,
+        detail: &Value,
+    ) -> Result<bool, ApiError> {
+        let Some(dc) = self.decision.as_ref().filter(|d| d.config().safety_gate) else {
+            return Ok(false);
+        };
+        match dc.evaluate_safety(action, detail).await {
+            Ok((SafetyVerdict::Allow, _)) => Ok(false),
+            Ok((SafetyVerdict::Deny, conf)) => {
+                self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                Err(ApiError::forbidden(format!(
+                    "action '{action}' denied by decision_model safety gate (model={}, confidence={conf:.2})",
+                    dc.model()
+                )))
+            }
+            Ok((SafetyVerdict::Escalate, conf)) => {
+                if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
+                    check_approval_webhook(
+                        webhook,
+                        actor,
+                        action,
+                        json!({
+                            "escalated_by": "decision_model",
+                            "confidence": conf,
+                            "detail": detail,
+                        }),
+                    )
+                    .await?;
+                    Ok(true)
+                } else {
+                    self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                    Err(ApiError::forbidden(format!(
+                        "action '{action}' escalated by decision_model safety gate (confidence={conf:.2}) but no approval_webhook is configured"
+                    )))
+                }
+            }
+            Err(e) => {
+                if dc.config().safety_fail_closed {
+                    self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                    Err(ApiError::forbidden(format!(
+                        "action '{action}' denied: decision_model safety gate error (fail-closed): {e}"
+                    )))
+                } else {
+                    tracing::warn!(action, error = %e, "decision_model safety gate error (fail-open)");
+                    Ok(false)
+                }
+            }
+        }
     }
 
     pub async fn active_session_count(&self) -> usize {
@@ -1181,11 +1252,13 @@ impl Manager {
                 }
                 if let Some(native) = marks_native {
                     fast.last_marks = native;
+                    fast.last_marks_frame_gen = raw_gen;
                 }
                 if opts.grid {
                     fast.last_grid_dims = Some(opts.effective_grid_dims());
                 }
                 if raw_gen > 0 {
+                    fast.last_frame_gen = raw_gen;
                     fast.shot_cache = Some((opts.cache_key(raw_gen), reply.clone()));
                 }
             }
@@ -1216,6 +1289,28 @@ impl Manager {
             return Err(ApiError::bad_request("commands must not be empty"));
         }
         let session = self.get(id).await?;
+        // Optimistic concurrency guard (`if_frame_gen`) and optional 3rd-strike loop circuit-breaker.
+        if let Ok(mut fast) = session.fast.lock() {
+            if let Some(expected_gen) = req.if_frame_gen {
+                if fast.last_frame_gen > 0 && fast.last_frame_gen != expected_gen {
+                    return Err(ApiError::conflict(json!({
+                        "error": format!(
+                            "stale screen: expected frame_gen {expected_gen}, current frame_gen is {}; take a fresh screenshot before acting",
+                            fast.last_frame_gen
+                        ),
+                        "expected_frame_gen": expected_gen,
+                        "current_frame_gen": fast.last_frame_gen,
+                    })));
+                }
+            }
+            if req.block_on_loop_stop && fast.loop_detector.verdict() == agent_helpers::LoopVerdict::Stop {
+                return Err(ApiError::conflict(json!({
+                    "error": "loop circuit-breaker triggered (3+ repeated non-effective actions with no screen change); take a fresh screenshot and try a different approach",
+                    "loop_verdict": "stop",
+                })));
+            }
+            fast.consecutive_wait_ms = 0;
+        }
         let (native_dims, shot_dims, peer_platform) = {
             let info = session.info.lock().await;
             let status_dims = info.last_status.as_ref().and_then(|s| s.get("screen")).and_then(parse_screen_dims);
@@ -1248,21 +1343,59 @@ impl Manager {
             last_kind = kind.clone();
 
             let reply = if kind == "type" {
-                let text = mapped.get("text").and_then(Value::as_str).unwrap_or("");
+                let raw_text = mapped.get("text").and_then(Value::as_str).unwrap_or("");
+                let clean_text = agent_helpers::sanitize_type_text(raw_text);
                 let submit = mapped.get("submit").and_then(Value::as_bool).unwrap_or(false);
+                let shift_enter = req.shift_enter_newlines
+                    || mapped
+                        .get("shift_enter_newlines")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 let use_paste = req
                     .paste_threshold
-                    .is_some_and(|th| th > 0 && text.chars().count() >= th);
+                    .is_some_and(|th| th > 0 && clean_text.chars().count() >= th);
                 let mut res = if use_paste {
-                    self.clipboard_set_for(id, Some(text), None, actor, Instant::now()).await?;
+                    self.clipboard_set_for(id, Some(&clean_text), None, actor, Instant::now()).await?;
                     let modifier = if peer_platform.contains("mac") { "meta" } else { "ctrl" };
                     let paste_cmd = json!({"type": "hotkey", "key": "v", "modifiers": [modifier]});
                     self.forward_for(id, paste_cmd, timeout, Some("type"), actor, Instant::now()).await?
+                } else if shift_enter && clean_text.contains('\n') {
+                    let lines: Vec<&str> = clean_text.split('\n').collect();
+                    let mut last_res = json!({"type": "ok"});
+                    for (li, line) in lines.iter().enumerate() {
+                        if !line.is_empty() {
+                            last_res = self
+                                .forward_for(
+                                    id,
+                                    json!({"type": "type", "text": line}),
+                                    timeout,
+                                    Some("type"),
+                                    actor,
+                                    Instant::now(),
+                                )
+                                .await?;
+                        }
+                        if li + 1 < lines.len() {
+                            last_res = self
+                                .forward_for(
+                                    id,
+                                    json!({"type": "hotkey", "key": "Return", "modifiers": ["shift"]}),
+                                    timeout,
+                                    Some("hotkey"),
+                                    actor,
+                                    Instant::now(),
+                                )
+                                .await?;
+                        }
+                    }
+                    last_res
                 } else {
-                    // Strip gateway-only `submit` field before forwarding to headless-client.
+                    // Strip gateway-only fields before forwarding to headless-client.
                     let mut fwd = mapped.clone();
                     if let Some(o) = fwd.as_object_mut() {
+                        o.insert("text".into(), json!(clean_text));
                         o.remove("submit");
+                        o.remove("shift_enter_newlines");
                     }
                     self.forward_for(id, fwd, timeout, Some(&kind), actor, now).await?
                 };
@@ -1288,9 +1421,11 @@ impl Manager {
                     .get("y")
                     .and_then(Value::as_i64)
                     .ok_or_else(|| ApiError::bad_request("tripleclick requires integer x and y"))?;
-                let mut res = json!({"type": "ok"});
+                let held_mods = extract_pointer_modifiers(&mapped);
+                self.hold_modifiers_for(id, &held_mods, timeout, actor).await?;
+                let mut res = Ok(json!({"type": "ok"}));
                 for click_i in 0..3 {
-                    res = self
+                    match self
                         .forward_for(
                             id,
                             json!({"type": "click", "x": x, "y": y}),
@@ -1299,12 +1434,23 @@ impl Manager {
                             actor,
                             Instant::now(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(r) => res = Ok(r),
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
                     if click_i < 2 {
-                        self.sleep_while_connected(&session, Duration::from_millis(40)).await?;
+                        if let Err(e) = self.sleep_while_connected(&session, Duration::from_millis(40)).await {
+                            res = Err(e);
+                            break;
+                        }
                     }
                 }
-                res
+                self.release_modifiers_for(id, &held_mods, timeout, actor).await;
+                res?
             } else if kind == "middleclick" {
                 let x = mapped
                     .get("x")
@@ -1314,78 +1460,154 @@ impl Manager {
                     .get("y")
                     .and_then(Value::as_i64)
                     .ok_or_else(|| ApiError::bad_request("middleclick requires integer x and y"))?;
-                self.forward_for(
-                    id,
-                    json!({"type": "mousedown", "x": x, "y": y, "button": "middle"}),
-                    timeout,
-                    Some("middleclick"),
-                    actor,
-                    Instant::now(),
-                )
-                .await?;
-                self.forward_for(
-                    id,
-                    json!({"type": "mouseup", "x": x, "y": y, "button": "middle"}),
-                    timeout,
-                    Some("middleclick"),
-                    actor,
-                    Instant::now(),
-                )
-                .await?
+                let held_mods = extract_pointer_modifiers(&mapped);
+                self.hold_modifiers_for(id, &held_mods, timeout, actor).await?;
+                let down = self
+                    .forward_for(
+                        id,
+                        json!({"type": "mousedown", "x": x, "y": y, "button": "middle"}),
+                        timeout,
+                        Some("middleclick"),
+                        actor,
+                        Instant::now(),
+                    )
+                    .await;
+                let res = match down {
+                    Ok(_) => {
+                        self.forward_for(
+                            id,
+                            json!({"type": "mouseup", "x": x, "y": y, "button": "middle"}),
+                            timeout,
+                            Some("middleclick"),
+                            actor,
+                            Instant::now(),
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                self.release_modifiers_for(id, &held_mods, timeout, actor).await;
+                res?
             } else if kind == "drag_path" || (kind == "drag" && mapped.get("waypoints").is_some()) {
                 let wps = agent_helpers::parse_waypoints(&mapped)?;
-                let steps = mapped
-                    .get("steps")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(6) as usize;
+                let legs = wps.len().saturating_sub(1);
+                let steps = agent_helpers::steps_per_leg(
+                    legs,
+                    mapped.get("steps").and_then(Value::as_u64).map(|v| v as usize),
+                );
                 let step_delay_ms = mapped
                     .get("step_delay_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(12)
                     .min(200);
                 let button = mapped.get("button").and_then(Value::as_str).unwrap_or("left");
+                let held_mods = extract_pointer_modifiers(&mapped);
                 let pts = agent_helpers::interpolate_waypoints(&wps, steps);
                 let (x0, y0) = pts[0];
-                self.forward_for(
-                    id,
-                    json!({"type": "mousedown", "x": x0, "y": y0, "button": button}),
-                    timeout,
-                    Some("drag_path"),
-                    actor,
-                    Instant::now(),
-                )
-                .await?;
-                for &(px, py) in pts.iter().skip(1) {
-                    if step_delay_ms > 0 {
-                        self.sleep_while_connected(&session, Duration::from_millis(step_delay_ms))
-                            .await?;
-                    }
-                    self.forward_for(
+                self.hold_modifiers_for(id, &held_mods, timeout, actor).await?;
+                if let Err(e) = self
+                    .forward_for(
                         id,
-                        json!({"type": "mousemove", "x": px, "y": py}),
+                        json!({"type": "mousedown", "x": x0, "y": y0, "button": button}),
                         timeout,
                         Some("drag_path"),
                         actor,
                         Instant::now(),
                     )
-                    .await?;
+                    .await
+                {
+                    self.release_modifiers_for(id, &held_mods, timeout, actor).await;
+                    return Err(e);
                 }
-                let &(xl, yl) = pts.last().unwrap_or(&(x0, y0));
-                self.forward_for(
-                    id,
-                    json!({"type": "mouseup", "x": xl, "y": yl, "button": button}),
-                    timeout,
-                    Some("drag_path"),
-                    actor,
-                    Instant::now(),
-                )
-                .await?
+                let (mut last_x, mut last_y) = (x0, y0);
+                let mut move_err: Option<ApiError> = None;
+                for &(px, py) in pts.iter().skip(1) {
+                    if step_delay_ms > 0 {
+                        if let Err(e) = self
+                            .sleep_while_connected(&session, Duration::from_millis(step_delay_ms))
+                            .await
+                        {
+                            move_err = Some(e);
+                            break;
+                        }
+                    }
+                    match self
+                        .forward_for(
+                            id,
+                            json!({"type": "mousemove", "x": px, "y": py}),
+                            timeout,
+                            Some("drag_path"),
+                            actor,
+                            Instant::now(),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            last_x = px;
+                            last_y = py;
+                        }
+                        Err(e) => {
+                            move_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                // Always release mouse button at last reached waypoint and release held modifiers.
+                let up_res = self
+                    .forward_for(
+                        id,
+                        json!({"type": "mouseup", "x": last_x, "y": last_y, "button": button}),
+                        timeout,
+                        Some("drag_path"),
+                        actor,
+                        Instant::now(),
+                    )
+                    .await;
+                self.release_modifiers_for(id, &held_mods, timeout, actor).await;
+                if let Some(e) = move_err {
+                    return Err(e);
+                }
+                up_res?
+            } else if matches!(kind.as_str(), "click" | "doubleclick" | "rightclick" | "drag")
+                && mapped.get("modifiers").is_some()
+            {
+                let held_mods = extract_pointer_modifiers(&mapped);
+                let mut fwd = mapped.clone();
+                if let Some(o) = fwd.as_object_mut() {
+                    o.remove("modifiers");
+                }
+                self.hold_modifiers_for(id, &held_mods, timeout, actor).await?;
+                let res = self
+                    .forward_for(id, fwd, timeout, Some(&kind), actor, Instant::now())
+                    .await;
+                self.release_modifiers_for(id, &held_mods, timeout, actor).await;
+                res?
             } else {
                 self.forward_for(id, mapped, timeout, Some(&kind), actor, Instant::now()).await?
             };
             results.push(reply);
-            if !delay.is_zero() && idx + 1 < req.commands.len() {
-                self.sleep_while_connected(&session, delay).await?;
+            if idx + 1 < req.commands.len() {
+                if req.settle_between_batch {
+                    let sub_max = Duration::from_millis(req.wait_settle_ms.unwrap_or(500).min(2_000));
+                    let sub_start = Instant::now();
+                    let mut sub_det = image_util::SettleDetector::with_preset(sub_max, image_util::SettlePreset::Fast);
+                    loop {
+                        let shot = self
+                            .screenshot_for(id, req.screenshot_opts.clone(), Duration::from_secs(10), actor, Instant::now())
+                            .await?;
+                        let sig = shot
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .and_then(|b64| image_util::signature_32x18(b64).ok())
+                            .unwrap_or_default();
+                        if sub_det.observe(sub_start.elapsed(), &sig) {
+                            break;
+                        }
+                        self.sleep_while_connected(&session, Duration::from_millis(60)).await?;
+                    }
+                } else if !delay.is_zero() {
+                    self.sleep_while_connected(&session, delay).await?;
+                }
             }
         }
 
@@ -1395,7 +1617,7 @@ impl Manager {
         let mut settle_outcome = SettleOutcome::None;
         if let Some(max_ms) = req.wait_settle_ms {
             let start = Instant::now();
-            let mut detector = image_util::SettleDetector::new(Duration::from_millis(max_ms));
+            let mut detector = image_util::SettleDetector::with_preset(Duration::from_millis(max_ms), req.settle_preset);
             let poll = Duration::from_millis(80);
             loop {
                 let shot = self
@@ -1494,9 +1716,16 @@ impl Manager {
             tracer.record(&trace_entry);
         }
         if let Ok(mut fast) = session.fast.lock() {
-            fast.action_history.push_back(ActionHistoryEntry::from(&trace_entry));
+            let hist_entry = ActionHistoryEntry::from(&trace_entry);
+            fast.action_seq = fast.action_seq.saturating_add(1);
+            let seq = fast.action_seq;
+            fast.action_history.push_back(hist_entry.clone());
             while fast.action_history.len() > MAX_ACTION_HISTORY {
                 fast.action_history.pop_front();
+            }
+            fast.full_history.push_back((seq, hist_entry));
+            while fast.full_history.len() > MAX_FULL_HISTORY {
+                fast.full_history.pop_front();
             }
         }
 
@@ -1522,6 +1751,136 @@ impl Manager {
             }
         }
         Ok(out)
+    }
+
+    /// Queryable, paginated content-free action history for one session.
+    pub async fn session_history_for(
+        &self,
+        id: &str,
+        query: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+        actor: &AgentIdentity,
+    ) -> Result<Value, ApiError> {
+        let session = self.get_for(id, actor).await?;
+        let cap = limit.clamp(1, 100);
+        let q = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let (entries, total, loop_state) = session
+            .fast
+            .lock()
+            .map(|fast| {
+                let total = fast.full_history.len();
+                let items: Vec<Value> = fast
+                    .full_history
+                    .iter()
+                    .rev()
+                    .filter(|(seq, _)| before_seq.map(|b| *seq < b).unwrap_or(true))
+                    .filter(|(_, entry)| {
+                        let Some(q) = q.as_deref() else { return true };
+                        entry.kind.to_ascii_lowercase().contains(q)
+                            || entry
+                                .key
+                                .as_deref()
+                                .map(|k| k.to_ascii_lowercase().contains(q))
+                                .unwrap_or(false)
+                            || format!("{:?}", entry.settle).to_ascii_lowercase().contains(q)
+                    })
+                    .take(cap)
+                    .map(|(seq, entry)| {
+                        let mut v = serde_json::to_value(entry).unwrap_or_else(|_| json!({}));
+                        if let Some(o) = v.as_object_mut() {
+                            o.insert("seq".into(), json!(seq));
+                        }
+                        v
+                    })
+                    .collect();
+                (items, total, fast.loop_detector.summary())
+            })
+            .unwrap_or_else(|_| (Vec::new(), 0, json!({})));
+        let next_before = entries.last().and_then(|e| e.get("seq")).and_then(Value::as_u64);
+        Ok(json!({
+            "session_id": id,
+            "total": total,
+            "count": entries.len(),
+            "next_before": next_before,
+            "loop_detector": loop_state,
+            "entries": entries,
+        }))
+    }
+
+    async fn hold_modifiers_for(
+        &self,
+        id: &str,
+        mods: &[String],
+        timeout: Duration,
+        actor: &AgentIdentity,
+    ) -> Result<(), ApiError> {
+        for (i, m) in mods.iter().enumerate() {
+            if let Err(e) = self
+                .forward_for(
+                    id,
+                    json!({"type": "keydown", "key": m}),
+                    timeout,
+                    Some("keydown"),
+                    actor,
+                    Instant::now(),
+                )
+                .await
+            {
+                self.release_modifiers_for(id, &mods[..i], timeout, actor).await;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn release_modifiers_for(
+        &self,
+        id: &str,
+        mods: &[String],
+        timeout: Duration,
+        actor: &AgentIdentity,
+    ) {
+        for m in mods.iter().rev() {
+            let _ = self
+                .forward_for(
+                    id,
+                    json!({"type": "keyup", "key": m}),
+                    timeout,
+                    Some("keyup"),
+                    actor,
+                    Instant::now(),
+                )
+                .await;
+        }
+    }
+
+    async fn enrich_approval_detail(&self, id: Option<&str>, mut base: Value) -> Value {
+        let Some(sid) = id else {
+            return base;
+        };
+        if let Ok(session) = self.get(sid).await {
+            let (target_id, device) = {
+                let info = session.info.lock().await;
+                (info.target_id.clone(), info.device.clone())
+            };
+            let recent: Vec<ActionHistoryEntry> = session
+                .fast
+                .lock()
+                .ok()
+                .map(|f| f.action_history.iter().rev().take(5).cloned().collect())
+                .unwrap_or_default();
+            if let Some(o) = base.as_object_mut() {
+                o.insert("target_id".into(), json!(target_id));
+                if let Some(dev) = device {
+                    o.insert("device".into(), json!(dev));
+                }
+                if !recent.is_empty() {
+                    o.insert("recent_actions".into(), json!(recent));
+                }
+            }
+        }
+        base
     }
 
     /// Run OCR on a fresh PNG screenshot and return fuzzy-ranked matches for `query`.
@@ -1558,6 +1917,48 @@ impl Manager {
         let boxes = ocr::run_ocr(&png_bytes).await?;
         let (ox, oy) = crop.map(|c| (c.x, c.y)).unwrap_or((0, 0));
         let mut matches = ocr::rank_boxes(query, &boxes, min_score, case_sensitive, max_results);
+        let mut semantic_meta: Option<Value> = None;
+        if let Some(dc) = self.decision.as_ref().filter(|d| d.config().ocr_semantic_fallback) {
+            let threshold = dc.config().ocr_fallback_threshold;
+            let ambiguous_tie = matches.len() >= 2
+                && matches[0].score == matches[1].score
+                && matches[0].score < 100;
+            let needs_fallback = matches.is_empty()
+                || matches[0].score < threshold
+                || ambiguous_tie;
+            if needs_fallback && !boxes.is_empty() {
+                match dc.pick_ocr_match(query, &boxes).await {
+                    Ok(Some((idx, conf))) => {
+                        if let Some(b) = boxes.get(idx) {
+                            let (cx, cy) = b.center();
+                            let semantic_match = ocr::RankedTextMatch {
+                                text: b.text.clone(),
+                                x: b.x,
+                                y: b.y,
+                                width: b.width,
+                                height: b.height,
+                                center_x: cx,
+                                center_y: cy,
+                                score: (conf * 100.0).round().clamp(1.0, 100.0) as u32,
+                                confidence: b.confidence,
+                            };
+                            matches.retain(|m| !(m.x == semantic_match.x && m.y == semantic_match.y && m.text == semantic_match.text));
+                            matches.insert(0, semantic_match);
+                            matches.truncate(max_results.max(1));
+                            semantic_meta = Some(json!({
+                                "used": true,
+                                "model": dc.model(),
+                                "confidence": (conf * 1000.0).round() / 1000.0,
+                            }));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::debug!(query, error = %e, "decision_model OCR semantic fallback failed");
+                    }
+                }
+            }
+        }
         if ox > 0 || oy > 0 {
             for m in &mut matches {
                 m.x = m.x.saturating_add(ox);
@@ -1566,12 +1967,16 @@ impl Manager {
                 m.center_y = m.center_y.saturating_add(oy);
             }
         }
-        Ok(json!({
+        let mut resp = json!({
             "query": query,
             "count": matches.len(),
             "frame_gen": shot.get("frame_gen").cloned().unwrap_or(Value::Null),
             "matches": matches,
-        }))
+        });
+        if let (Some(obj), Some(meta)) = (resp.as_object_mut(), semantic_meta) {
+            obj.insert("semantic_match".into(), meta);
+        }
+        Ok(resp)
     }
 
     /// Find UI text via OCR + fuzzy ranker and click the `occurrence`-th best match.
@@ -1585,6 +1990,7 @@ impl Manager {
         min_score: u32,
         case_sensitive: bool,
         dry_run: bool,
+        if_frame_gen: Option<u64>,
         wait_settle_ms: Option<u64>,
         return_screenshot: bool,
         screenshot_opts: ScreenshotOptions,
@@ -1619,6 +2025,7 @@ impl Manager {
             wait_settle_ms,
             return_screenshot,
             screenshot_opts,
+            if_frame_gen,
             ..Default::default()
         };
         let mut res = self
@@ -1642,6 +2049,8 @@ impl Manager {
         mark: Option<u32>,
         cell: Option<&str>,
         button: &str,
+        allow_stale: bool,
+        if_frame_gen: Option<u64>,
         wait_settle_ms: Option<u64>,
         return_screenshot: bool,
         screenshot_opts: ScreenshotOptions,
@@ -1651,16 +2060,30 @@ impl Manager {
         let session = self.get_for(id, actor).await?;
         let (x, y, target_meta) = match (mark, cell) {
             (Some(mark_id), None) => {
-                let found = session
-                    .fast
-                    .lock()
-                    .ok()
-                    .and_then(|fast| fast.last_marks.iter().find(|m| m.id == mark_id).cloned())
-                    .ok_or_else(|| {
+                let found = {
+                    let fast = session
+                        .fast
+                        .lock()
+                        .map_err(|_| ApiError::internal("session fast state poisoned"))?;
+                    if !allow_stale
+                        && fast.last_marks_frame_gen > 0
+                        && fast.last_frame_gen > fast.last_marks_frame_gen
+                    {
+                        return Err(ApiError::conflict(json!({
+                            "error": format!(
+                                "mark #{mark_id} is stale (captured at frame_gen {}, current frame_gen is {}); take a fresh screenshot with ocr_marks=true or pass allow_stale=true",
+                                fast.last_marks_frame_gen, fast.last_frame_gen
+                            ),
+                            "marks_frame_gen": fast.last_marks_frame_gen,
+                            "current_frame_gen": fast.last_frame_gen,
+                        })));
+                    }
+                    fast.last_marks.iter().find(|m| m.id == mark_id).cloned().ok_or_else(|| {
                         ApiError::not_found(format!(
                             "mark #{mark_id} not found (take a screenshot with ocr_marks=true first)"
                         ))
-                    })?;
+                    })?
+                };
                 (found.center_x as i64, found.center_y as i64, json!({"mark": found}))
             }
             (None, Some(cell_str)) => {
@@ -1698,6 +2121,7 @@ impl Manager {
             wait_settle_ms,
             return_screenshot,
             screenshot_opts,
+            if_frame_gen,
             ..Default::default()
         };
         let mut res = self
@@ -1813,14 +2237,21 @@ impl Manager {
             self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
-            check_approval_webhook(
-                webhook,
-                actor,
-                "terminal",
-                json!({"session_id": id, "action": req.action}),
-            )
+        let gate_detail = json!({
+            "session_id": id,
+            "action": req.action,
+            "command": req.command,
+        });
+        let escalated = self
+            .check_decision_safety_gate(actor, "terminal", &gate_detail)
             .await?;
+        if !escalated {
+            if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
+                let enriched = self
+                    .enrich_approval_detail(Some(id), json!({"session_id": id, "action": req.action}))
+                    .await;
+                check_approval_webhook(webhook, actor, "terminal", enriched).await?;
+            }
         }
         let cmd = match req.action.as_str() {
             "exec" => {
@@ -1864,14 +2295,15 @@ impl Manager {
             self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
-            check_approval_webhook(
-                webhook,
-                actor,
-                "system_action",
-                json!({"session_id": id, "action": req.action}),
-            )
+        let gate_detail = json!({"session_id": id, "action": req.action});
+        let escalated = self
+            .check_decision_safety_gate(actor, "system_action", &gate_detail)
             .await?;
+        if !escalated {
+            if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
+                let enriched = self.enrich_approval_detail(id, gate_detail).await;
+                check_approval_webhook(webhook, actor, "system_action", enriched).await?;
+            }
         }
         match req.action.as_str() {
             "wol" => {
@@ -1922,6 +2354,19 @@ impl Manager {
         now: Instant,
     ) -> Result<Value, ApiError> {
         let session = self.get_for(id, actor).await?;
+        let requested_ms = timeout_s.min(120).saturating_mul(1000);
+        if let Ok(mut fast) = session.fast.lock() {
+            if fast.consecutive_wait_ms >= agent_helpers::MAX_CONSECUTIVE_WAIT_MS {
+                return Err(ApiError::conflict(json!({
+                    "error": format!(
+                        "consecutive wait cap ({}s) reached with no intervening input action; inspect the screen or act before waiting again",
+                        agent_helpers::MAX_CONSECUTIVE_WAIT_MS / 1000
+                    ),
+                    "consecutive_wait_cap_s": agent_helpers::MAX_CONSECUTIVE_WAIT_MS / 1000,
+                })));
+            }
+            fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(requested_ms);
+        }
         let mode = mode.unwrap_or("change");
         let start = Instant::now();
         let max_dur = Duration::from_secs(timeout_s.min(120));
@@ -2006,6 +2451,122 @@ impl Manager {
         }))
     }
 
+    /// Poll OCR text on the remote screen until the configured `[decision_model]` judges
+    /// `condition` to be true (above `min_confidence`), or until `timeout_s` elapses.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wait_for_condition_for(
+        &self,
+        id: &str,
+        condition: &str,
+        timeout_s: u64,
+        poll_ms: u64,
+        crop: Option<image_util::CropRect>,
+        return_screenshot: bool,
+        screenshot_opts: ScreenshotOptions,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if condition.trim().is_empty() {
+            return Err(ApiError::bad_request("condition must not be empty"));
+        }
+        let dc = self.decision.as_ref().ok_or_else(|| {
+            ApiError::bad_request(
+                "wait_for_condition requires [decision_model] enabled = true (TypeSafe AI API or local decision model)",
+            )
+        })?;
+        let session = self.get_for(id, actor).await?;
+        let requested_ms = timeout_s.min(120).saturating_mul(1000);
+        if let Ok(mut fast) = session.fast.lock() {
+            if fast.consecutive_wait_ms >= agent_helpers::MAX_CONSECUTIVE_WAIT_MS {
+                return Err(ApiError::conflict(json!({
+                    "error": format!(
+                        "consecutive wait cap ({}s) reached with no intervening input action; inspect the screen or act before waiting again",
+                        agent_helpers::MAX_CONSECUTIVE_WAIT_MS / 1000
+                    ),
+                    "consecutive_wait_cap_s": agent_helpers::MAX_CONSECUTIVE_WAIT_MS / 1000,
+                })));
+            }
+            fast.consecutive_wait_ms = fast.consecutive_wait_ms.saturating_add(requested_ms);
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(timeout_s.min(120));
+        let poll = Duration::from_millis(poll_ms.clamp(200, 5_000));
+        let ocr_opts = ScreenshotOptions {
+            format: Some(image_util::ImageFormatKind::Png),
+            crop,
+            ..Default::default()
+        };
+
+        let mut polls = 0u32;
+        let last_confidence;
+        let last_excerpt;
+        let mut matched = false;
+
+        loop {
+            polls = polls.saturating_add(1);
+            let shot = self
+                .screenshot_for(
+                    id,
+                    ocr_opts.clone(),
+                    Duration::from_secs(10),
+                    actor,
+                    if polls == 1 { now } else { Instant::now() },
+                )
+                .await?;
+            let b64 = shot
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::upstream("screenshot missing image data"))?;
+            let png_bytes = STANDARD
+                .decode(b64)
+                .map_err(|e| ApiError::internal(format!("OCR screenshot decode: {e}")))?;
+            let boxes = ocr::run_ocr(&png_bytes).await?;
+            let ocr_text = boxes
+                .iter()
+                .map(|b| b.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let excerpt: String = ocr_text.chars().take(400).collect();
+
+            let decision = dc
+                .check_screen_condition(condition, &ocr_text)
+                .await
+                .map_err(|e| ApiError::upstream(format!("decision_model error: {e}")))?;
+            if decision.value && decision.confidence >= dc.config().min_confidence {
+                last_confidence = decision.confidence;
+                last_excerpt = excerpt;
+                matched = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                last_confidence = decision.confidence;
+                last_excerpt = excerpt;
+                break;
+            }
+            self.sleep_while_connected(&session, poll).await?;
+        }
+
+        let mut out = json!({
+            "matched": matched,
+            "condition": condition,
+            "model": dc.model(),
+            "confidence": (last_confidence * 1000.0).round() / 1000.0,
+            "polls": polls,
+            "elapsed_ms": start.elapsed().as_millis() as u64,
+            "ocr_excerpt": last_excerpt,
+        });
+        if return_screenshot {
+            let final_shot = self
+                .screenshot_for(id, screenshot_opts, Duration::from_secs(10), actor, Instant::now())
+                .await?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("screenshot".into(), final_shot);
+            }
+        }
+        Ok(out)
+    }
+
     /// Execute a file transfer operation (`list`, `download`, `upload`, `mkdir`, `remove`).
     pub async fn file_transfer_for(
         &self,
@@ -2018,14 +2579,19 @@ impl Manager {
             self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
-            check_approval_webhook(
-                webhook,
-                actor,
-                "file_transfer",
-                json!({"session_id": id, "action": req.action, "remote_path": req.remote_path}),
-            )
+        let gate_detail = json!({
+            "session_id": id,
+            "action": req.action,
+            "remote_path": req.remote_path,
+        });
+        let escalated = self
+            .check_decision_safety_gate(actor, "file_transfer", &gate_detail)
             .await?;
+        if !escalated {
+            if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
+                let enriched = self.enrich_approval_detail(Some(id), gate_detail).await;
+                check_approval_webhook(webhook, actor, "file_transfer", enriched).await?;
+            }
         }
         let path = req.remote_path.trim();
         if path.contains('\0') {
@@ -2406,13 +2972,19 @@ fn device_error(e: DeviceError) -> ApiError {
 
 async fn spawn_client(argv: &[String], stdin_pipe: bool) -> std::io::Result<Child> {
     let (program, args) = argv.split_first().expect("non-empty argv");
-    Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(if stdin_pipe { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // Put each client (and any wrapper-script children) in its own process group so `kill(-pid)`
+        // reaps the entire tree without leaving orphan grandchildren.
+        cmd.process_group(0);
+    }
+    cmd.spawn()
 }
 
 const STDERR_LINE_CAP: usize = 8 * 1024;
@@ -2529,6 +3101,15 @@ impl Owned {
     fn kill(&mut self) {
         match self {
             Owned::Child(c) => {
+                #[cfg(unix)]
+                if let Some(pid) = c.id() {
+                    if pid > 0 {
+                        // Signal the entire process group first so wrapper-script grandchildren exit too.
+                        unsafe {
+                            kill(-(pid as i32), SIGKILL);
+                        }
+                    }
+                }
                 let _ = c.start_kill();
             }
             Owned::Adopted(p) => {
@@ -2654,6 +3235,25 @@ fn listener_pid(port: u16) -> Option<u32> {
 }
 
 /// Build a click/doubleclick/tripleclick/rightclick/middleclick command JSON for `(x, y)`.
+fn extract_pointer_modifiers(cmd: &Value) -> Vec<String> {
+    cmd.get("modifiers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|m| match m.trim().to_ascii_lowercase().as_str() {
+                    "cmd" | "command" | "super" | "win" | "meta" => "Meta".to_string(),
+                    "ctrl" | "control" => "Control".to_string(),
+                    "alt" | "opt" | "option" => "Alt".to_string(),
+                    "shift" => "Shift".to_string(),
+                    other => other.to_string(),
+                })
+                .filter(|m| !m.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn click_command_for_button(button: &str, x: i64, y: i64) -> Result<Value, ApiError> {
     let kind = match button {
         "left" | "" => "click",

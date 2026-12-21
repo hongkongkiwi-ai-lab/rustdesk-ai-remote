@@ -40,6 +40,13 @@ impl SessionStateStore {
                     for item in list {
                         map.insert(item.ws_port, item);
                     }
+                } else {
+                    // Line-tolerant JSONL recovery fallback.
+                    for line in text.lines() {
+                        if let Ok(item) = serde_json::from_str::<PersistedSession>(line.trim()) {
+                            map.insert(item.ws_port, item);
+                        }
+                    }
                 }
             }
         }
@@ -77,25 +84,55 @@ impl SessionStateStore {
     }
 
     fn flush(&self, map: &HashMap<u16, PersistedSession>) {
+        use std::io::Write;
         let Some(path) = self.path.as_ref() else {
             return;
         };
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let items: Vec<&PersistedSession> = map.values().collect();
         if let Ok(text) = serde_json::to_string_pretty(&items) {
             let tmp = tmp_path(path);
-            if fs::write(&tmp, format!("{text}\n")).is_ok() {
+            let data = format!("{text}\n");
+            let write_ok = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&tmp)
+                        .and_then(|mut f| {
+                            f.write_all(data.as_bytes())?;
+                            f.sync_all()
+                        })
+                        .is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::write(&tmp, data).is_ok()
+                }
+            };
+            if write_ok {
                 let _ = fs::rename(&tmp, path);
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
+    use rand::RngCore;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sessions.json");
-    path.with_file_name(format!(".{name}.tmp.{}", std::process::id()))
+    path.with_file_name(format!(".{name}.tmp.{:016x}", rand::rngs::OsRng.next_u64()))
 }
 
 #[cfg(test)]

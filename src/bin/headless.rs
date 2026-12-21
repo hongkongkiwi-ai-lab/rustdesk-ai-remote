@@ -419,27 +419,42 @@ fn main() {
                             }
                         }
                         req = decode_rx.recv() => {
-                            // `screenshot`: decode the newest frame now.
+                            // `screenshot`: reuse cached decoded PNG when no new frame batch arrived.
                             if let Some(reply) = req {
-                                let frames = frame_buffer.clone();
-                                let codec = frame_codec;
-                                let out_path = ws_bridge::frame_png_path();
-                                let at = last_frame_at;
-                                let bridge = bridge_for_decode.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    let res = match at {
-                                        None => Err("No frame yet".to_owned()),
-                                        Some(frame_at) => decode_latest_frame(codec, &frames, screen_w, screen_h, &out_path)
-                                            .map_err(|e| e.to_string())
-                                            .and_then(|written| {
-                                                if written { Ok(frame_at) } else { Err("No frame yet".to_owned()) }
-                                            }),
-                                    };
-                                                    if let Ok(frame_at) = res {
-                                                        bridge.note_frame_decoded(frame_at);
+                                if bridge_for_decode.is_decoded_current() {
+                                    let _ = reply.send(Ok(()));
+                                } else {
+                                    let frames = frame_buffer.clone();
+                                    let codec = frame_codec;
+                                    let out_path = ws_bridge::frame_png_path();
+                                    let at = last_frame_at;
+                                    let gen = bridge_for_decode.frame_generation();
+                                    let bridge = bridge_for_decode.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let res = match at {
+                                            None => Err("No frame yet".to_owned()),
+                                            Some(frame_at) => decode_latest_frame(codec, &frames, screen_w, screen_h, &out_path)
+                                                .map_err(|e| e.to_string())
+                                                .and_then(|written| {
+                                                    if written {
+                                                        let bytes = std::fs::read(&out_path).map_err(|e| e.to_string())?;
+                                                        Ok((frame_at, bytes))
+                                                    } else {
+                                                        Err("No frame yet".to_owned())
                                                     }
-                                                    let _ = reply.send(res.map(|_| ()));
-                                                });
+                                                }),
+                                        };
+                                        match res {
+                                            Ok((frame_at, bytes)) => {
+                                                bridge.note_frame_decoded_bytes(frame_at, gen, bytes);
+                                                let _ = reply.send(Ok(()));
+                                            }
+                                            Err(e) => {
+                                                let _ = reply.send(Err(e));
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         }
                         cmd = command_rx.recv() => {
@@ -1452,13 +1467,39 @@ async fn handle_command(
             let mut msg2 = Message::new(); msg2.set_key_event(ke2);
             handler.send(client::Data::Message(msg2));
         }
-        ws_bridge::WsCommand::Type { text } => {
-            let mut ke = KeyEvent::new();
-            ke.mode = KeyboardMode::Legacy.into();
-            ke.press = true;
-            ke.set_seq(text);
-            let mut msg = Message::new(); msg.set_key_event(ke);
-            handler.send(client::Data::Message(msg));
+        ws_bridge::WsCommand::Type { text, shift_enter_newlines } => {
+            if !shift_enter_newlines || (!text.contains('\n') && !text.contains('\r')) {
+                let mut ke = KeyEvent::new();
+                ke.mode = KeyboardMode::Legacy.into();
+                ke.press = true;
+                ke.set_seq(text);
+                let mut msg = Message::new(); msg.set_key_event(ke);
+                handler.send(client::Data::Message(msg));
+            } else {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                let lines: Vec<&str> = normalized.split('\n').collect();
+                for (idx, line) in lines.iter().enumerate() {
+                    if !line.is_empty() {
+                        let mut ke = KeyEvent::new();
+                        ke.mode = KeyboardMode::Legacy.into();
+                        ke.press = true;
+                        ke.set_seq((*line).to_string());
+                        let mut msg = Message::new(); msg.set_key_event(ke);
+                        handler.send(client::Data::Message(msg));
+                    }
+                    if idx + 1 < lines.len() {
+                        let mods = vec!["shift".to_string()];
+                        if let Some(ke_down) = hotkey_event("enter", &mods, true) {
+                            let mut m1 = Message::new(); m1.set_key_event(ke_down);
+                            handler.send(client::Data::Message(m1));
+                        }
+                        if let Some(ke_up) = hotkey_event("enter", &mods, false) {
+                            let mut m2 = Message::new(); m2.set_key_event(ke_up);
+                            handler.send(client::Data::Message(m2));
+                        }
+                    }
+                }
+            }
         }
         ws_bridge::WsCommand::Hotkey { key, modifiers, press: _ } => {
             let ke_down = match hotkey_event(&key, &modifiers, true) {
@@ -2236,7 +2277,7 @@ mod input_tests {
     /// event (`ui_session_interface.rs:914`): Legacy mode, `press`, `seq`.
     #[tokio::test]
     async fn type_sends_the_upstream_input_string_event() {
-        let (w, _) = run(vec![ws_bridge::WsCommand::Type { text: "rd-mcp test".into() }]).await;
+        let (w, _) = run(vec![ws_bridge::WsCommand::Type { text: "rd-mcp test".into(), shift_enter_newlines: false }]).await;
         assert_eq!(keys(&w), vec!["mode=0 seq_len=11 mods=[] press=true down=false".to_owned()]);
     }
 
@@ -2244,7 +2285,7 @@ mod input_tests {
     /// the peer as a `Seq` event, but its log line shows only `seq_len=7`.
     #[tokio::test]
     async fn type_text_reaches_the_wire_but_not_the_log() {
-        let (w, _) = run(vec![ws_bridge::WsCommand::Type { text: "hunter2".into() }]).await;
+        let (w, _) = run(vec![ws_bridge::WsCommand::Type { text: "hunter2".into(), shift_enter_newlines: false }]).await;
         assert_eq!(keys(&w), vec!["mode=0 seq_len=7 mods=[] press=true down=false".to_owned()]);
         let ke = w.iter().find_map(|msg| match msg.union {
             Some(message::Union::KeyEvent(ref ke)) => Some(ke),

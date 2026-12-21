@@ -2,6 +2,7 @@
 //! and the MCP stdio mode (`--mcp`) that exposes the same manager as tools.
 //! The binary entry point is `src/main.rs`; `src/bin/mock_headless_client.rs` is a test double.
 
+pub mod agent_helpers;
 pub mod cli;
 pub mod client;
 pub mod config;

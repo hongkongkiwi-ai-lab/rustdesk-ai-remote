@@ -63,6 +63,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
             .route("/sessions/{id}", get(status).delete(delete_session))
             .route("/sessions/{id}/screenshot", post(screenshot))
             .route("/sessions/{id}/input", post(input))
+            .route("/sessions/{id}/input/batch", post(input))
             .route("/sessions/{id}/reconnect", post(reconnect))
             .route("/sessions/{id}/display", post(switch_display))
             .route("/sessions/{id}/clipboard", get(clipboard_get).post(clipboard_set))
@@ -285,11 +286,75 @@ async fn input(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let (cmd, kind) = input_command(&body)?;
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
+    let is_enhanced = obj.contains_key("commands")
+        || obj.contains_key("coord_space")
+        || obj.contains_key("wait_settle_ms")
+        || obj.contains_key("return_screenshot")
+        || obj.contains_key("screenshot_after_ms")
+        || obj.contains_key("paste_threshold")
+        || obj.contains_key("delay_ms");
+    if !is_enhanced {
+        let (cmd, kind) = input_command(&body)?;
+        let value = m
+            .input_enhanced_for(
+                &id,
+                crate::agent_helpers::EnhancedInputRequest {
+                    commands: vec![cmd],
+                    ..Default::default()
+                },
+                INPUT_TIMEOUT,
+                &actor,
+                Instant::now(),
+            )
+            .await?;
+        tracing::debug!(session = %id, action = %kind, "input forwarded");
+        return Ok(Json(value));
+    }
+
+    let commands: Vec<Value> = if let Some(arr) = obj.get("commands") {
+        arr.as_array()
+            .ok_or_else(|| ApiError::bad_request("commands must be a JSON array"))?
+            .clone()
+    } else if let Some(cmd) = obj.get("command") {
+        vec![cmd.clone()]
+    } else {
+        vec![body.clone()]
+    };
+    let coord_space = match obj.get("coord_space").and_then(Value::as_str) {
+        Some(s) => crate::agent_helpers::CoordSpace::parse(s)?,
+        None => crate::agent_helpers::CoordSpace::Native,
+    };
+    let delay_ms = obj.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+    let wait_settle_ms = obj.get("wait_settle_ms").and_then(Value::as_u64);
+    let screenshot_after_ms = obj.get("screenshot_after_ms").and_then(Value::as_u64);
+    let return_screenshot = obj
+        .get("return_screenshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(wait_settle_ms.is_some() || screenshot_after_ms.is_some());
+    let paste_threshold = obj
+        .get("paste_threshold")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let screenshot_opts = match obj.get("screenshot_options") {
+        Some(so) if !so.is_null() => ScreenshotOptions::from_json(so)?,
+        _ => ScreenshotOptions::default(),
+    };
+    let req = crate::agent_helpers::EnhancedInputRequest {
+        commands,
+        delay_ms,
+        coord_space,
+        wait_settle_ms,
+        screenshot_after_ms,
+        return_screenshot,
+        screenshot_opts,
+        paste_threshold,
+    };
     let value = m
-        .forward_for(&id, cmd, INPUT_TIMEOUT, Some(&kind), &actor, Instant::now())
+        .input_enhanced_for(&id, req, INPUT_TIMEOUT, &actor, Instant::now())
         .await?;
-    tracing::debug!(session = %id, action = %kind, "input forwarded");
     Ok(Json(value))
 }
 
@@ -389,10 +454,22 @@ async fn wait_screen_change(
     let timeout_s = v.get("timeout_s").and_then(Value::as_u64).unwrap_or(10);
     let poll_ms = v.get("poll_ms").and_then(Value::as_u64).unwrap_or(300);
     let min_diff = v.get("min_diff_percent").and_then(Value::as_f64).unwrap_or(0.5);
+    let mode = v.get("mode").and_then(Value::as_str);
+    let max_cell_threshold = v.get("max_cell_threshold").and_then(Value::as_u64).map(|x| x.min(255) as u8);
     let opts = ScreenshotOptions::from_json(&v)?;
     Ok(Json(
-        m.wait_for_screen_change_for(&id, timeout_s, poll_ms, min_diff, opts, &actor, Instant::now())
-            .await?,
+        m.wait_for_screen_change_for(
+            &id,
+            timeout_s,
+            poll_ms,
+            min_diff,
+            mode,
+            max_cell_threshold,
+            opts,
+            &actor,
+            Instant::now(),
+        )
+        .await?,
     ))
 }
 

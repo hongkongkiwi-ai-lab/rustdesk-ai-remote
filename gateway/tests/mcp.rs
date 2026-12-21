@@ -255,7 +255,9 @@ async fn initialize_and_tool_list() {
     for k in ["id", "max_width", "format"] {
         assert!(schema("screenshot")["properties"].get(k).is_some(), "{k}");
     }
-    assert_eq!(schema("input")["required"], json!(["id", "command"]));
+    assert_eq!(schema("input")["required"], json!(["id"]));
+    assert!(schema("input")["properties"].get("command").is_some());
+    assert!(schema("input")["properties"].get("commands").is_some());
     assert_eq!(schema("kill_all")["properties"], json!({}));
     assert_eq!(schema("list_sessions")["properties"], json!({}));
     assert_eq!(schema("close_session")["required"], json!(["id"]));

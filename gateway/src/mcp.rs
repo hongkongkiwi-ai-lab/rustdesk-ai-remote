@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::ApiError;
-use crate::http::{input_command, INPUT_TIMEOUT, SCREENSHOT_TIMEOUT};
+use crate::http::{INPUT_TIMEOUT, SCREENSHOT_TIMEOUT};
 use crate::image_util::{CropRect, ImageFormatKind, ScreenshotOptions};
 use crate::manager::{CreateBody, FileTransferRequest, Manager, SystemActionRequest, TerminalRequest};
 use crate::policy::AgentIdentity;
@@ -114,14 +114,36 @@ struct ScreenshotArgs {
     /// Convert screenshot to grayscale to save tokens on text-heavy screens
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grayscale: Option<bool>,
+    /// Optional ETag frame generation: skip re-encoding and return `unchanged: true` if unchanged
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    if_changed_since: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct InputArgs {
     /// Session id returned by `connect`
     id: String,
-    /// One client command object, e.g. {"type":"click","x":10,"y":20}
-    command: Value,
+    /// One client command object, e.g. {"type":"click","x":10,"y":20} (optional when `commands` is set)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<Value>,
+    /// Batch of client commands to execute sequentially in one call (stops on first error)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commands: Option<Vec<Value>>,
+    /// Optional delay in ms between commands in a `commands` batch (default 0, max 5000)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delay_ms: Option<u64>,
+    /// Coordinate space for pointer commands: `native` (default), `screenshot`, or `normalized` (`0.0..=1.0`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coord_space: Option<String>,
+    /// Wait up to this many ms for the screen to settle (32x18 max-cell diff + blank hold) after input
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_settle_ms: Option<u64>,
+    /// Return a post-action screenshot in the same tool call (defaults to true when `wait_settle_ms` or `screenshot_after_ms` is set)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_screenshot: Option<bool>,
+    /// If set, `type` commands with char length >= threshold use clipboard+paste instead of key-by-key typing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paste_threshold: Option<usize>,
     /// If set, sleep this many milliseconds after input and attach a fresh screenshot (compound click-and-screenshot)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     screenshot_after_ms: Option<u64>,
@@ -233,6 +255,12 @@ struct WaitScreenChangeArgs {
     /// Minimum mean pixel difference percentage to count as changed (default 0.5)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     min_diff_percent: Option<f64>,
+    /// Wait mode: `change` (default) or `settle` (wait until 32x18 screen signature stops changing)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    /// Optional 32x18 max per-cell luminance delta threshold (0..=255) for small-popup change/settle detection
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_cell_threshold: Option<u8>,
     /// Optional max_width for returned screenshot
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_width: Option<u64>,
@@ -487,6 +515,7 @@ impl Gateway {
             quality: a.quality,
             crop,
             grayscale: a.grayscale.unwrap_or(false),
+            if_changed_since: a.if_changed_since,
         };
         let mut reply = None;
         for attempt in 0..=NO_FRAME_RETRIES {
@@ -509,32 +538,44 @@ impl Gateway {
     }
 
     async fn do_input(&self, a: InputArgs, actor: &AgentIdentity) -> Result<CallToolResult, ApiError> {
-        let (cmd, kind) = input_command(&a.command)?;
-        let value = self
-            .manager
-            .forward_for(&a.id, cmd, INPUT_TIMEOUT, Some(&kind), actor, Instant::now())
-            .await?;
-        tracing::debug!(session = %a.id, action = %kind, "input forwarded");
-        if let Some(delay_ms) = a.screenshot_after_ms {
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms.min(10_000))).await;
-            }
-            let format = match a.screenshot_format.as_deref() {
-                Some(f) => Some(
-                    ImageFormatKind::parse(f)
-                        .ok_or_else(|| ApiError::bad_request("screenshot_format must be jpeg, png, or webp"))?,
-                ),
-                None => None,
-            };
-            let opts = ScreenshotOptions {
+        let commands = match (a.commands, a.command) {
+            (Some(cmds), _) => cmds,
+            (None, Some(cmd)) => vec![cmd],
+            (None, None) => return Err(ApiError::bad_request("either command or commands is required")),
+        };
+        let coord_space = match a.coord_space.as_deref() {
+            Some(s) => crate::agent_helpers::CoordSpace::parse(s)?,
+            None => crate::agent_helpers::CoordSpace::Native,
+        };
+        let format = match a.screenshot_format.as_deref() {
+            Some(f) => Some(
+                ImageFormatKind::parse(f)
+                    .ok_or_else(|| ApiError::bad_request("screenshot_format must be jpeg, png, or webp"))?,
+            ),
+            None => None,
+        };
+        let return_screenshot = a
+            .return_screenshot
+            .unwrap_or(a.wait_settle_ms.is_some() || a.screenshot_after_ms.is_some());
+        let req = crate::agent_helpers::EnhancedInputRequest {
+            commands,
+            delay_ms: a.delay_ms.unwrap_or(0),
+            coord_space,
+            wait_settle_ms: a.wait_settle_ms,
+            screenshot_after_ms: a.screenshot_after_ms,
+            return_screenshot,
+            screenshot_opts: ScreenshotOptions {
                 max_width: a.screenshot_max_width.map(|w| w.min(u32::MAX as u64) as u32),
                 format,
                 ..Default::default()
-            };
-            let shot = self
-                .manager
-                .screenshot_for(&a.id, opts, SCREENSHOT_TIMEOUT, actor, Instant::now())
-                .await?;
+            },
+            paste_threshold: a.paste_threshold,
+        };
+        let mut value = self
+            .manager
+            .input_enhanced_for(&a.id, req, INPUT_TIMEOUT, actor, Instant::now())
+            .await?;
+        if let Some(shot) = value.as_object_mut().and_then(|o| o.remove("screenshot")) {
             let (img_block, meta_text) = screenshot_blocks(&shot)?;
             let mut res = CallToolResult::success(vec![
                 ContentBlock::text(format!("{} {meta_text}", value)),
@@ -571,6 +612,8 @@ impl Gateway {
                 a.timeout_s.unwrap_or(10),
                 a.poll_ms.unwrap_or(300),
                 a.min_diff_percent.unwrap_or(0.5),
+                a.mode.as_deref(),
+                a.max_cell_threshold,
                 opts,
                 actor,
                 Instant::now(),
@@ -580,8 +623,10 @@ impl Gateway {
         let (img_block, _) = screenshot_blocks(shot)?;
         let summary = json!({
             "changed": res["changed"],
+            "settled": res.get("settled").cloned().unwrap_or(Value::Null),
             "elapsed_ms": res["elapsed_ms"],
-            "diff_percent": res["diff_percent"],
+            "diff_percent": res.get("diff_percent").cloned().unwrap_or(Value::Null),
+            "max_cell_diff": res.get("max_cell_diff").cloned().unwrap_or(Value::Null),
             "width": shot["width"],
             "height": shot["height"],
         });
@@ -645,6 +690,9 @@ fn screenshot_blocks(r: &Value) -> Result<(ContentBlock, String), ApiError> {
 }
 
 fn screenshot_reply_to_tool_result(r: &Value) -> Result<CallToolResult, ApiError> {
+    if r.get("unchanged").and_then(Value::as_bool) == Some(true) {
+        return Ok(ok(r.clone()));
+    }
     let (img, text) = screenshot_blocks(r)?;
     Ok(CallToolResult::success(vec![img, ContentBlock::text(text)]))
 }

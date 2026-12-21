@@ -291,6 +291,13 @@ fn answer(value: &Value, kind: &str, shared: &Shared) -> Value {
             "peer_platform": "Mock",
             "screen": [640, 480],
             "active_display": shared.active_display.load(ORDER),
+            "frame_gen": if !shared.screen_color_file.is_empty()
+                && std::fs::read_to_string(&shared.screen_color_file).is_ok_and(|c| c.trim() == "white")
+            {
+                2
+            } else {
+                1
+            },
             "last_frame_age_ms": 0,
             "login_error": null,
             "disconnect_reason": if state == "disconnected" { json!(shared.reason) } else { Value::Null },
@@ -309,6 +316,7 @@ fn answer(value: &Value, kind: &str, shared: &Shared) -> Value {
                 "format": format,
                 "width": 1,
                 "height": 1,
+                "frame_gen": if use_white { 2 } else { 1 },
                 "age_ms": 0,
                 "data": if use_white { PNG_1X1_WHITE } else { PNG_1X1 },
             })

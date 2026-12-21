@@ -28,6 +28,8 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+use crate::agent_helpers::{self, EnhancedInputRequest, LoopDetector};
+
 use crate::client::{self, ClientError, Ws};
 use crate::config::{
     expand_command, is_direct_ip, normalize_server, validate_server, validate_target_id, Config,
@@ -222,10 +224,21 @@ enum Cmd {
     },
 }
 
-/// One live session: its record, QA recorder, plus the channel to its supervisor.
+/// Per-session fast-path state (dims, 32x18 signature, ETag screenshot cache, loop detector).
+#[derive(Default)]
+struct SessionFastState {
+    native_dims: Option<(u32, u32)>,
+    last_shot_dims: Option<(u32, u32)>,
+    last_shot_sig: Option<Vec<u8>>,
+    shot_cache: Option<(image_util::ScreenshotCacheKey, Value)>,
+    loop_detector: LoopDetector,
+}
+
+/// One live session: its record, QA recorder, fast-path state, plus the channel to its supervisor.
 pub struct Session {
     info: Arc<Mutex<SessionInfo>>,
     recorder: Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    fast: Arc<std::sync::Mutex<SessionFastState>>,
     ws_port: Arc<AtomicU16>,
     tx: mpsc::Sender<Cmd>,
 }
@@ -607,6 +620,7 @@ impl Manager {
         let session = Arc::new(Session {
             info: info.clone(),
             recorder: recorder.clone(),
+            fast: Arc::new(std::sync::Mutex::new(SessionFastState::default())),
             ws_port: ws_port_cell,
             tx: tx.clone(),
         });
@@ -836,6 +850,7 @@ impl Manager {
             Arc::new(Session {
                 info,
                 recorder,
+                fast: Arc::new(std::sync::Mutex::new(SessionFastState::default())),
                 ws_port: ws_port_cell,
                 tx,
             }),
@@ -950,7 +965,8 @@ impl Manager {
         }
     }
 
-    /// Capture a screenshot with optional gateway-side resizing, cropping, grayscale, and compression.
+    /// Capture a screenshot with optional gateway-side resizing, cropping, grayscale, compression,
+    /// and frame-generation ETag caching.
     pub async fn screenshot_for(
         &self,
         id: &str,
@@ -965,23 +981,268 @@ impl Manager {
         if opts.quality.is_none() {
             opts.quality = self.cfg.screenshot_quality;
         }
+        let session = self.get(id).await?;
+        let known_gen = {
+            let info = session.info.lock().await;
+            if let Err(e) = actor.can_access_session(info.owner_agent.as_deref()) {
+                self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+            if info.state == ConnState::Connected {
+                info.last_status
+                    .as_ref()
+                    .and_then(|s| s.get("frame_gen"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        if let Some(since) = opts.if_changed_since {
+            if known_gen > 0 && known_gen <= since {
+                session.info.lock().await.lease.renew(now);
+                return Ok(json!({
+                    "type": "screenshot",
+                    "unchanged": true,
+                    "frame_gen": known_gen,
+                }));
+            }
+        }
+        if known_gen > 0 {
+            let key = opts.cache_key(known_gen);
+            let cached = session.fast.lock().ok().and_then(|fast| {
+                fast.shot_cache
+                    .as_ref()
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, v)| v.clone())
+            });
+            if let Some(val) = cached {
+                session.info.lock().await.lease.renew(now);
+                return Ok(val);
+            }
+        }
+
         let cmd = opts.to_client_command();
         let raw_reply = self.forward_for(id, cmd, timeout, None, actor, now).await?;
-        let reply = image_util::postprocess_reply(raw_reply, &opts)?;
-        if reply.get("type").and_then(Value::as_str) == Some("screenshot") {
-            self.telemetry.screenshots_total.fetch_add(1, Ordering::Relaxed);
-            if let Ok(s) = self.get(id).await {
-                let rec_view = s
-                    .recorder
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().map(|rec| { rec.record_screenshot(&reply); rec.view() }));
-                if let Some(view) = rec_view {
-                    s.info.lock().await.recording = Some(view);
+        let raw_gen = raw_reply.get("frame_gen").and_then(Value::as_u64).unwrap_or(known_gen);
+        if let Some(since) = opts.if_changed_since {
+            if raw_gen > 0 && raw_gen <= since {
+                return Ok(json!({
+                    "type": "screenshot",
+                    "unchanged": true,
+                    "frame_gen": raw_gen,
+                }));
+            }
+        }
+        if raw_gen > 0 {
+            let key = opts.cache_key(raw_gen);
+            if let Ok(fast) = session.fast.lock() {
+                if let Some((cached_key, cached_val)) = &fast.shot_cache {
+                    if *cached_key == key {
+                        return Ok(cached_val.clone());
+                    }
                 }
             }
         }
+
+        let raw_w = raw_reply.get("width").and_then(Value::as_u64).map(|v| v as u32);
+        let raw_h = raw_reply.get("height").and_then(Value::as_u64).map(|v| v as u32);
+        let mut reply = image_util::postprocess_reply(raw_reply, &opts)?;
+        if raw_gen > 0 && reply.get("frame_gen").is_none() {
+            reply["frame_gen"] = json!(raw_gen);
+        }
+        if reply.get("type").and_then(Value::as_str) == Some("screenshot") {
+            self.telemetry.screenshots_total.fetch_add(1, Ordering::Relaxed);
+            // Update native/screenshot dimensions, 32x18 signature, and ETag cache.
+            let status_dims = {
+                let info = session.info.lock().await;
+                info.last_status.as_ref().and_then(|s| s.get("screen")).and_then(parse_screen_dims)
+            };
+            let out_dims = reply
+                .get("width")
+                .and_then(Value::as_u64)
+                .zip(reply.get("height").and_then(Value::as_u64))
+                .map(|(w, h)| (w as u32, h as u32));
+            let sig = reply
+                .get("data")
+                .and_then(Value::as_str)
+                .and_then(|b64| image_util::signature_32x18(b64).ok());
+            if let Ok(mut fast) = session.fast.lock() {
+                if let Some(d) = status_dims {
+                    fast.native_dims = Some(d);
+                } else if fast.native_dims.is_none() {
+                    if let (Some(w), Some(h)) = (raw_w, raw_h) {
+                        if w > 0 && h > 0 {
+                            fast.native_dims = Some((w, h));
+                        }
+                    }
+                }
+                if let Some(d) = out_dims {
+                    fast.last_shot_dims = Some(d);
+                }
+                if let Some(s) = sig {
+                    fast.last_shot_sig = Some(s);
+                }
+                if raw_gen > 0 {
+                    fast.shot_cache = Some((opts.cache_key(raw_gen), reply.clone()));
+                }
+            }
+            let rec_view = session
+                .recorder
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|rec| { rec.record_screenshot(&reply); rec.view() }));
+            if let Some(view) = rec_view {
+                session.info.lock().await.recording = Some(view);
+            }
+        }
         Ok(reply)
+    }
+
+    /// Execute one or a batch of input commands with optional coordinate-space mapping,
+    /// clipboard-paste fast-path for long text, PandaDive-style settle wait, post-action
+    /// screenshot, and loop-detection warnings.
+    pub async fn input_enhanced_for(
+        &self,
+        id: &str,
+        req: EnhancedInputRequest,
+        timeout: Duration,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if req.commands.is_empty() {
+            return Err(ApiError::bad_request("commands must not be empty"));
+        }
+        let session = self.get(id).await?;
+        let (native_dims, shot_dims, peer_platform) = {
+            let info = session.info.lock().await;
+            let status_dims = info.last_status.as_ref().and_then(|s| s.get("screen")).and_then(parse_screen_dims);
+            let platform = info
+                .last_status
+                .as_ref()
+                .and_then(|s| s.get("peer_platform"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let (fast_native, fast_shot) = session
+                .fast
+                .lock()
+                .ok()
+                .map(|f| (f.native_dims, f.last_shot_dims))
+                .unwrap_or((None, None));
+            (status_dims.or(fast_native), fast_shot, platform)
+        };
+
+        let delay = Duration::from_millis(req.delay_ms.min(5_000));
+        let mut results = Vec::with_capacity(req.commands.len());
+        let mut last_cmd = Value::Null;
+
+        for (idx, raw_cmd) in req.commands.iter().enumerate() {
+            let (validated, kind) = crate::http::input_command(raw_cmd)?;
+            let mapped = agent_helpers::map_command_coords(&validated, req.coord_space, native_dims, shot_dims)?;
+            last_cmd = mapped.clone();
+
+            // Optional clipboard-paste fast-path for long `type` strings.
+            let reply = if kind == "type" {
+                let text = mapped.get("text").and_then(Value::as_str).unwrap_or("");
+                let use_paste = req
+                    .paste_threshold
+                    .is_some_and(|th| th > 0 && text.chars().count() >= th);
+                if use_paste {
+                    self.clipboard_set_for(id, Some(text), None, actor, Instant::now()).await?;
+                    let modifier = if peer_platform.contains("mac") { "meta" } else { "ctrl" };
+                    let paste_cmd = json!({"type": "hotkey", "key": "v", "modifiers": [modifier]});
+                    self.forward_for(id, paste_cmd, timeout, Some("type"), actor, Instant::now()).await?
+                } else {
+                    self.forward_for(id, mapped, timeout, Some(&kind), actor, now).await?
+                }
+            } else {
+                self.forward_for(id, mapped, timeout, Some(&kind), actor, Instant::now()).await?
+            };
+            results.push(reply);
+            if !delay.is_zero() && idx + 1 < req.commands.len() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+
+        // Optional settle wait (PandaDive SettleDetector) or legacy fixed sleep + post-action screenshot.
+        let mut post_shot: Option<Value> = None;
+        let mut settled_ms: Option<u64> = None;
+        if let Some(max_ms) = req.wait_settle_ms {
+            let start = Instant::now();
+            let mut detector = image_util::SettleDetector::new(Duration::from_millis(max_ms));
+            let poll = Duration::from_millis(80);
+            loop {
+                let shot = self
+                    .screenshot_for(id, req.screenshot_opts.clone(), Duration::from_secs(10), actor, Instant::now())
+                    .await?;
+                let sig = shot
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .and_then(|b64| image_util::signature_32x18(b64).ok())
+                    .unwrap_or_default();
+                let elapsed = start.elapsed();
+                post_shot = Some(shot);
+                if detector.observe(elapsed, &sig) {
+                    settled_ms = Some(elapsed.as_millis() as u64);
+                    break;
+                }
+                tokio::time::sleep(poll).await;
+            }
+        } else if let Some(ms) = req.screenshot_after_ms {
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms.min(10_000))).await;
+            }
+            if req.return_screenshot {
+                post_shot = Some(
+                    self.screenshot_for(id, req.screenshot_opts.clone(), Duration::from_secs(10), actor, Instant::now())
+                        .await?,
+                );
+            }
+        } else if req.return_screenshot {
+            post_shot = Some(
+                self.screenshot_for(id, req.screenshot_opts.clone(), Duration::from_secs(10), actor, Instant::now())
+                    .await?,
+            );
+        }
+
+        // Loop detection check against the latest 32x18 screen signature.
+        let post_sig = post_shot
+            .as_ref()
+            .and_then(|s| s.get("data"))
+            .and_then(Value::as_str)
+            .and_then(|b64| image_util::signature_32x18(b64).ok());
+        let loop_verdict = session
+            .fast
+            .lock()
+            .ok()
+            .map(|mut fast| {
+                let sig_ref = post_sig.as_deref().or(fast.last_shot_sig.as_deref()).map(|s| s.to_vec());
+                fast.loop_detector.record(&last_cmd, native_dims, sig_ref.as_deref())
+            })
+            .unwrap_or(agent_helpers::LoopVerdict::Ok);
+
+        let mut out = if results.len() == 1 {
+            results.pop().unwrap_or_else(|| json!({"type": "ok"}))
+        } else {
+            json!({
+                "type": "ok",
+                "executed": results.len(),
+                "results": results,
+            })
+        };
+        if let Some(ms) = settled_ms {
+            out["settled_ms"] = json!(ms);
+        }
+        if let Some(msg) = loop_verdict.message() {
+            out["loop_warning"] = json!(msg);
+        }
+        if req.return_screenshot {
+            if let Some(shot) = post_shot {
+                out["screenshot"] = shot;
+            }
+        }
+        Ok(out)
     }
 
     /// Read the remote clipboard (returns `{"type":"clipboard","text":"..."}`).
@@ -1188,10 +1449,44 @@ impl Manager {
         timeout_s: u64,
         poll_ms: u64,
         min_diff_percent: f64,
+        mode: Option<&str>,
+        max_cell_threshold: Option<u8>,
         opts: ScreenshotOptions,
         actor: &AgentIdentity,
         now: Instant,
     ) -> Result<Value, ApiError> {
+        let mode = mode.unwrap_or("change");
+        let start = Instant::now();
+        let max_dur = Duration::from_secs(timeout_s.min(120));
+        let poll = Duration::from_millis(poll_ms.clamp(50, 5_000));
+
+        if mode == "settle" {
+            let mut detector = image_util::SettleDetector::new(max_dur);
+            if let Some(th) = max_cell_threshold {
+                detector.change_threshold = th;
+            }
+            loop {
+                let shot = self
+                    .screenshot_for(id, opts.clone(), Duration::from_secs(10), actor, Instant::now())
+                    .await?;
+                let sig = shot
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .and_then(|b64| image_util::signature_32x18(b64).ok())
+                    .unwrap_or_default();
+                let elapsed = start.elapsed();
+                if detector.observe(elapsed, &sig) {
+                    return Ok(json!({
+                        "changed": true,
+                        "settled": true,
+                        "elapsed_ms": elapsed.as_millis() as u64,
+                        "screenshot": shot,
+                    }));
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+
         let baseline = self
             .screenshot_for(id, opts.clone(), Duration::from_secs(10), actor, now)
             .await?;
@@ -1200,11 +1495,11 @@ impl Manager {
             .and_then(Value::as_str)
             .ok_or_else(|| ApiError::upstream("baseline screenshot missing image data"))?
             .to_string();
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(timeout_s.min(120));
-        let poll = Duration::from_millis(poll_ms.clamp(50, 5_000));
+        let base_sig = image_util::signature_32x18(&base_data)?;
+        let deadline = start + max_dur;
         let mut latest = baseline;
         let mut last_diff = 0.0_f64;
+        let mut last_max_cell = 0u8;
 
         while Instant::now() < deadline {
             tokio::time::sleep(poll).await;
@@ -1212,14 +1507,22 @@ impl Manager {
                 .screenshot_for(id, opts.clone(), Duration::from_secs(10), actor, Instant::now())
                 .await?;
             if let Some(cur_data) = shot.get("data").and_then(Value::as_str) {
+                let cur_sig = image_util::signature_32x18(cur_data)?;
+                let cell_delta = image_util::max_cell_diff(&base_sig, &cur_sig);
                 let diff = image_util::frame_diff_percent(&base_data, cur_data)?;
                 last_diff = diff;
+                last_max_cell = cell_delta;
                 latest = shot;
-                if diff >= min_diff_percent {
+                let triggered = match max_cell_threshold {
+                    Some(th) => cell_delta >= th,
+                    None => diff >= min_diff_percent || cell_delta >= 24,
+                };
+                if triggered {
                     return Ok(json!({
                         "changed": true,
                         "elapsed_ms": start.elapsed().as_millis() as u64,
                         "diff_percent": (diff * 100.0).round() / 100.0,
+                        "max_cell_diff": cell_delta,
                         "screenshot": latest,
                     }));
                 }
@@ -1229,6 +1532,7 @@ impl Manager {
             "changed": false,
             "elapsed_ms": start.elapsed().as_millis() as u64,
             "diff_percent": (last_diff * 100.0).round() / 100.0,
+            "max_cell_diff": last_max_cell,
             "screenshot": latest,
         }))
     }
@@ -1878,6 +2182,18 @@ fn listener_pid(port: u16) -> Option<u32> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.trim().parse::<u32>().ok())
+}
+
+/// Parse `status.screen` in either `[width, height]` or `{"width": w, "height": h}` form.
+fn parse_screen_dims(sc: &Value) -> Option<(u32, u32)> {
+    if let Some(arr) = sc.as_array() {
+        let w = arr.first()?.as_u64()? as u32;
+        let h = arr.get(1)?.as_u64()? as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    let w = sc.get("width").and_then(Value::as_u64)? as u32;
+    let h = sc.get("height").and_then(Value::as_u64)? as u32;
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// Snapshot of pre-disconnect peer state used to detect changes across reconnection.

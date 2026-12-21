@@ -51,6 +51,25 @@ metrics_public = false
 # Optional global approval webhook for sensitive actions (terminal, system_action, file_transfer)
 # approval_webhook = "http://approver.internal:8080/approve"
 
+# Optional System-1 decision model (disabled by default; no ML weights bundled in binary).
+# Supports remote TypeSafe AI Jev API (`provider = "typesafe"`, key via `TYPESAFE_API_KEY`)
+# or a local Jev-compatible / OpenAI-compatible sidecar (kev-0.8b, kev-4b, jeff-1, bonsai-4b, laya-322m, etc.).
+# Run `rd-mcp --list-decision-models` to see presets and `rd-mcp --download-decision-model kev-0.8b` to pre-download.
+# [decision_model]
+# enabled = false
+# provider = "typesafe"              # "typesafe" | "local" | "openai"
+# model = "jev-latest"               # or "kev-0.8b", "kev-4b", "jeff-1", "bonsai-4b", "laya-322m", or HF "owner/repo"
+# api_key_env = "TYPESAFE_API_KEY"   # env var name (never plaintext secret)
+# base_url = "https://api.typesafe.ai/v1/systemone" # or "http://127.0.0.1:8765/v1/systemone" for local sidecar
+# auto_download = false              # auto-download missing local model files into models_dir on startup
+# models_dir = "/data/models"
+# timeout_ms = 5000
+# ocr_semantic_fallback = true       # disambiguate fuzzy ties / paraphrases in find_text & click_text
+# ocr_fallback_threshold = 70
+# safety_gate = false                # opt-in semantic pre-filter for terminal / file_transfer / system_action
+# safety_fail_closed = true
+# min_confidence = 0.55
+
 [server]
 # Self-hosted RustDesk rendezvous server (`host` defaults to port 21116).
 # Omit or leave devices' server empty to use RustDesk's public server.

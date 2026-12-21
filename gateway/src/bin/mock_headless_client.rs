@@ -33,8 +33,10 @@ use tokio_tungstenite::tungstenite::Message;
 /// Ordering used for the `MOCK_NO_FRAME_FIRST` counter.
 const ORDER: std::sync::atomic::Ordering = std::sync::atomic::Ordering::SeqCst;
 
-/// A 1x1 opaque PNG.
+/// A 1x1 opaque black PNG.
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+/// A 1x1 opaque white PNG (used when `MOCK_SCREEN_COLOR_FILE` contains "white" for screen-diff tests).
+const PNG_1X1_WHITE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 
 #[derive(Default)]
 struct Shared {
@@ -42,7 +44,7 @@ struct Shared {
     server: String,
     /// The `-k` value, echoed in `status` (empty when none was given).
     key: String,
-    /// Bytes read from stdin after `--password-stdin` (the content is discarded).
+    /// Bytes read from stdin after `--password-stdin` / `--auth-json-stdin` (the content is discarded).
     stdin_bytes: usize,
     /// Whether stdin equalled the content of `MOCK_EXPECTED_STDIN_FILE`; `None` when unset.
     stdin_ok: Option<bool>,
@@ -50,12 +52,18 @@ struct Shared {
     state: std::sync::Mutex<String>,
     reason: String,
     log_path: String,
+    screen_color_file: String,
     /// `screenshot` requests still to be answered with "No frame yet".
     no_frame_left: std::sync::atomic::AtomicUsize,
     /// Bumped to make every open WebSocket close itself.
     generation: watch::Sender<u64>,
-    /// In-memory clipboard text for mock clipboard_get / clipboard_set.
+    /// In-memory clipboard text & optional base64 PNG image.
     clipboard: std::sync::Mutex<String>,
+    clipboard_image: std::sync::Mutex<Option<String>>,
+    /// Active display index (0-based).
+    active_display: std::sync::atomic::AtomicI32,
+    /// In-memory mock terminal output buffer.
+    terminal_buf: std::sync::Mutex<String>,
     /// In-memory virtual files (path -> base64 data) for mock file transfer tests.
     files: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// In-memory virtual directories.
@@ -101,7 +109,7 @@ fn main() {
         }
         else if let Some(v) = arg(&args, i, "--parent-pid") {
             parent_pid = v.parse().ok();
-        } else if args[i] == "--password-stdin" {
+        } else if args[i] == "--password-stdin" || args[i] == "--auth-json-stdin" {
             password_stdin = true;
         }
         // -P is accepted and ignored on purpose.
@@ -139,6 +147,7 @@ fn main() {
     shared.state = std::sync::Mutex::new(std::env::var("MOCK_INITIAL_STATE").unwrap_or_else(|_| "connecting".into()));
     shared.reason = std::env::var("MOCK_DISCONNECT_REASON").unwrap_or_else(|_| "mock disconnected".into());
     shared.log_path = std::env::var("MOCK_LOG_FILE").unwrap_or_default();
+    shared.screen_color_file = std::env::var("MOCK_SCREEN_COLOR_FILE").unwrap_or_default();
     shared.no_frame_left = std::sync::atomic::AtomicUsize::new(
         std::env::var("MOCK_NO_FRAME_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
     );
@@ -281,6 +290,7 @@ fn answer(value: &Value, kind: &str, shared: &Shared) -> Value {
             "direct": false,
             "peer_platform": "Mock",
             "screen": [640, 480],
+            "active_display": shared.active_display.load(ORDER),
             "last_frame_age_ms": 0,
             "login_error": null,
             "disconnect_reason": if state == "disconnected" { json!(shared.reason) } else { Value::Null },
@@ -291,24 +301,59 @@ fn answer(value: &Value, kind: &str, shared: &Shared) -> Value {
         }
         "screenshot" => {
             let format = value.get("format").and_then(Value::as_str).unwrap_or("jpeg");
+            let use_white = !shared.screen_color_file.is_empty()
+                && std::fs::read_to_string(&shared.screen_color_file)
+                    .is_ok_and(|c| c.trim() == "white");
             json!({
                 "type": "screenshot",
                 "format": format,
                 "width": 1,
                 "height": 1,
                 "age_ms": 0,
-                "data": PNG_1X1,
+                "data": if use_white { PNG_1X1_WHITE } else { PNG_1X1 },
             })
         }
-        "screensize" => json!({"type":"screensize","sizes":[[0,640,480]]}),
+        "screensize" => json!({"type":"screensize","sizes":[[0,640,480],[1,1280,720]]}),
         "peerinfo" => json!({"type":"peerinfo","platform":"Mock","info":{"server":shared.server,"key":shared.key}}),
+        "switch_display" => {
+            let d = value.get("display").and_then(Value::as_i64).unwrap_or(0) as i32;
+            shared.active_display.store(d, ORDER);
+            json!({"type":"ok","display":d})
+        }
+        "system_action" => {
+            let act = value.get("action").and_then(Value::as_str).unwrap_or("");
+            json!({"type":"ok","action":act})
+        }
+        "terminal_open" => json!({"type":"ok","terminal_id":1}),
+        "terminal_write" => {
+            let data = value.get("data").and_then(Value::as_str).unwrap_or("");
+            shared.terminal_buf.lock().unwrap().push_str(data);
+            json!({"type":"ok"})
+        }
+        "terminal_read" => {
+            let out = std::mem::take(&mut *shared.terminal_buf.lock().unwrap());
+            json!({"type":"terminal_output","output":out})
+        }
+        "terminal_exec" => {
+            let cmd = value.get("command").and_then(Value::as_str).unwrap_or("");
+            json!({"type":"terminal_exec","output":format!("mock-exec: {cmd}\n"),"exit_code":0})
+        }
+        "terminal_close" => json!({"type":"ok"}),
         "clipboard_get" => {
             let text = shared.clipboard.lock().unwrap().clone();
-            json!({"type":"clipboard","text":text})
+            let mut v = json!({"type":"clipboard","text":text});
+            if let Some(img) = shared.clipboard_image.lock().unwrap().clone() {
+                v["image_base64"] = json!(img);
+            }
+            v
         }
         "clipboard_set" => {
-            let text = value.get("text").and_then(Value::as_str).unwrap_or("");
-            *shared.clipboard.lock().unwrap() = text.to_string();
+            if let Some(text) = value.get("text").and_then(Value::as_str) {
+                *shared.clipboard.lock().unwrap() = text.to_string();
+            }
+            if let Some(img) = value.get("image_base64").and_then(Value::as_str) {
+                *shared.clipboard_image.lock().unwrap() = Some(img.to_string());
+            }
             json!({"type":"ok"})
         }
         "file_list" => {

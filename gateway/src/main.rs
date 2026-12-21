@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rd_mcp::{cli, config::Config, http, manager::Manager, mcp, policy::AgentIdentity};
+use rd_mcp::{cli, config::Config, http, manager::Manager, mcp, policy::AgentIdentity, tls};
 
 fn main() {
     let cfg = Config::load().unwrap_or_else(|e| {
@@ -27,14 +27,13 @@ fn main() {
         let _ = std::io::stdout().flush();
         std::process::exit(if ok { 0 } else { 1 });
     }
-    // Check auth configuration before spinning up the HTTP listener.
     if !cfg.mcp {
         let policy = rd_mcp::policy::PolicyRegistry::build(&cfg.token, &cfg.agents).unwrap_or_else(|e| {
             eprintln!("rd-mcp: {e}");
             std::process::exit(2);
         });
-        if !policy.has_any_http_token() {
-            eprintln!("rd-mcp: RDAI_TOKEN is not set (and no [[agents]] tokens are configured); refusing to start");
+        if !policy.has_any_http_token() && cfg.rustdesk_api_url.is_none() {
+            eprintln!("rd-mcp: RDAI_TOKEN is not set (and no [[agents]] tokens or --rustdesk-api-url are configured); refusing to start");
             std::process::exit(2);
         }
     } else if let Some(agent_name) = cfg.agent.as_deref() {
@@ -67,8 +66,11 @@ fn main() {
 async fn run(cfg: Config) -> Result<(), String> {
     let mcp_mode = cfg.is_mcp();
     let stdio_agent = cfg.agent.clone();
+    let tls_pair = match (&cfg.tls_cert, &cfg.tls_key) {
+        (Some(c), Some(k)) => Some((c.clone(), k.clone())),
+        _ => None,
+    };
     let manager = Arc::new(Manager::new(cfg)?);
-    // Clients left running by an earlier gateway are attached before the API is served.
     manager.adopt_running_clients().await;
     tokio::spawn(manager.clone().reaper());
     if mcp_mode {
@@ -85,6 +87,10 @@ async fn run(cfg: Config) -> Result<(), String> {
         }
         std::process::exit(0);
     }
+    let tls_acceptor = match tls_pair {
+        Some((cert, key)) => Some(tls::build_tls_acceptor(&cert, &key)?),
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind(manager.config().listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", manager.config().listen))?;
@@ -92,5 +98,10 @@ async fn run(cfg: Config) -> Result<(), String> {
     println!("LISTENING {local}");
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    axum::serve(listener, http::router(manager)).await.map_err(|e| e.to_string())
+    let router = http::router(manager);
+    if let Some(acceptor) = tls_acceptor {
+        tls::serve_tls(listener, router, acceptor).await
+    } else {
+        axum::serve(listener, router).await.map_err(|e| e.to_string())
+    }
 }

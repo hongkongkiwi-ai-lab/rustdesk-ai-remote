@@ -195,6 +195,10 @@ pub struct Config {
     #[arg(long)]
     pub record_video: bool,
 
+    /// Periodic background screenshot interval during QA recording in ms (0 disables timelapse).
+    #[arg(long, default_value_t = 0)]
+    pub record_interval_ms: u64,
+
     /// Maximum file size in bytes allowed for upload/download file transfers (default 10 MiB).
     #[arg(long, default_value_t = 10 * 1024 * 1024)]
     pub max_file_transfer_bytes: usize,
@@ -206,6 +210,31 @@ pub struct Config {
     /// Default screenshot JPEG `quality` (1..=100) applied when the caller does not specify one.
     #[arg(long)]
     pub screenshot_quality: Option<u8>,
+
+    /// Optional RustDesk Server Pro / `rustdesk-api` base URL (e.g. `https://rustdesk.example.com`)
+    /// for bearer-token auth and address-book device discovery.
+    #[arg(long)]
+    pub rustdesk_api_url: Option<String>,
+
+    /// Optional TLS certificate PEM path to serve HTTPS natively on `--listen`.
+    #[arg(long)]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Optional TLS private key PEM path (required when `--tls-cert` is set).
+    #[arg(long)]
+    pub tls_key: Option<PathBuf>,
+
+    /// Optional JSON file persisting non-secret session metadata across gateway restarts.
+    #[arg(long)]
+    pub sessions_state_file: Option<PathBuf>,
+
+    /// Allow scraping `GET /metrics` without a bearer token (default false: bearer auth required).
+    #[arg(long)]
+    pub metrics_public: bool,
+
+    /// Global approval webhook URL called before sensitive actions for non-admin callers.
+    #[arg(long)]
+    pub approval_webhook: Option<String>,
 
     /// Per-agent ACL policies loaded from `[[agents]]` in the `--config` TOML file.
     #[arg(skip)]
@@ -295,9 +324,16 @@ struct FileConfig {
     recordings_dir: Option<PathBuf>,
     record_all: Option<bool>,
     record_video: Option<bool>,
+    record_interval_ms: Option<u64>,
     max_file_transfer_bytes: Option<usize>,
     screenshot_max_width: Option<u32>,
     screenshot_quality: Option<u8>,
+    rustdesk_api_url: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    sessions_state_file: Option<PathBuf>,
+    metrics_public: Option<bool>,
+    approval_webhook: Option<String>,
     #[serde(default)]
     agents: Vec<crate::policy::AgentConfig>,
 }
@@ -354,6 +390,12 @@ impl Config {
         }
         if !self.mcp_path.starts_with('/') {
             return Err("mcp_path must start with '/'".into());
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err("both --tls-cert and --tls-key must be set together".into());
+        }
+        if let Some(url) = self.rustdesk_api_url.as_deref() {
+            crate::rustdesk_api::RustDeskApiClient::new(url)?;
         }
         // Validate agent configs early so startup fails cleanly on bad TOML policies.
         crate::policy::PolicyRegistry::build(&self.token, &self.agents)?;
@@ -449,6 +491,9 @@ impl Config {
         if let (Some(v), false) = (file.record_video, from_cli("record_video")) {
             self.record_video = v;
         }
+        if let (Some(v), false) = (file.record_interval_ms, from_cli("record_interval_ms")) {
+            self.record_interval_ms = v;
+        }
         if let (Some(v), false) = (file.max_file_transfer_bytes, from_cli("max_file_transfer_bytes")) {
             self.max_file_transfer_bytes = v;
         }
@@ -457,6 +502,24 @@ impl Config {
         }
         if let (Some(v), false) = (file.screenshot_quality, from_cli("screenshot_quality")) {
             self.screenshot_quality = Some(v);
+        }
+        if let (Some(v), false) = (file.rustdesk_api_url, from_cli("rustdesk_api_url")) {
+            self.rustdesk_api_url = Some(v);
+        }
+        if let (Some(v), false) = (file.tls_cert, from_cli("tls_cert")) {
+            self.tls_cert = Some(v);
+        }
+        if let (Some(v), false) = (file.tls_key, from_cli("tls_key")) {
+            self.tls_key = Some(v);
+        }
+        if let (Some(v), false) = (file.sessions_state_file, from_cli("sessions_state_file")) {
+            self.sessions_state_file = Some(v);
+        }
+        if let (Some(v), false) = (file.metrics_public, from_cli("metrics_public")) {
+            self.metrics_public = v;
+        }
+        if let (Some(v), false) = (file.approval_webhook, from_cli("approval_webhook")) {
+            self.approval_webhook = Some(v);
         }
         if !file.agents.is_empty() {
             self.agents = file.agents;
@@ -486,13 +549,31 @@ impl Config {
     }
 }
 
-/// A RustDesk ID as the gateway accepts it: 1–32 ASCII letters or digits, no spaces.
+/// True when `id` is a direct-IP target (`1.2.3.4`, `1.2.3.4:21118`, `[::1]`, `[::1]:21118`).
+pub fn is_direct_ip(id: &str) -> bool {
+    if id.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if id.parse::<std::net::SocketAddr>().is_ok() {
+        return true;
+    }
+    if id.starts_with('[') && id.ends_with(']') && id.len() > 2 {
+        return id[1..id.len() - 1].parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    false
+}
+
+/// A RustDesk ID as the gateway accepts it: 1–32 ASCII letters/digits (no spaces), OR a direct-IP
+/// address (`ip` / `ip:port` / `[ipv6]:port`).
 pub fn validate_target_id(id: &str) -> Result<(), String> {
+    if is_direct_ip(id) {
+        return Ok(());
+    }
     if id.is_empty() || id.len() > 32 {
         return Err("target_id must be 1..=32 characters".into());
     }
     if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err("target_id must be a RustDesk ID without spaces (letters and digits only)".into());
+        return Err("target_id must be a RustDesk ID without spaces (letters and digits only) or a direct IP[:port]".into());
     }
     Ok(())
 }

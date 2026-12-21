@@ -211,12 +211,50 @@ pub enum WsCommand {
         #[serde(default)]
         quality: Option<u8>,
     },
-    /// Read the latest remote clipboard text.
+    /// Read the latest remote clipboard (text and optional base64 PNG image).
     #[serde(rename = "clipboard_get")]
     ClipboardGet,
-    /// Write text to the remote clipboard.
+    /// Write text and/or a base64 PNG image to the remote clipboard.
     #[serde(rename = "clipboard_set")]
-    ClipboardSet { text: String },
+    ClipboardSet {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        image_base64: Option<String>,
+    },
+    /// Switch active remote display index (0-based).
+    #[serde(rename = "switch_display")]
+    SwitchDisplay { display: i32 },
+    /// Remote system action (`lock_screen`, `ctrl_alt_del`, `restart`).
+    #[serde(rename = "system_action")]
+    SystemAction { action: String },
+    /// Execute a command on the remote terminal (`ConnType::TERMINAL`).
+    #[serde(rename = "terminal_exec")]
+    TerminalExec {
+        command: String,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Open or ensure an interactive PTY session on `ConnType::TERMINAL`.
+    #[serde(rename = "terminal_open")]
+    TerminalOpen {
+        #[serde(default)]
+        rows: Option<i32>,
+        #[serde(default)]
+        cols: Option<i32>,
+    },
+    /// Write raw text/input to the open interactive PTY session.
+    #[serde(rename = "terminal_write")]
+    TerminalWrite { data: String },
+    /// Read buffered output from the open interactive PTY session.
+    #[serde(rename = "terminal_read")]
+    TerminalRead {
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Close the interactive PTY session.
+    #[serde(rename = "terminal_close")]
+    TerminalClose,
     /// List entries in a remote directory.
     #[serde(rename = "file_list")]
     FileList {
@@ -244,6 +282,20 @@ pub enum WsCommand {
     /// Remove a file on the remote machine.
     #[serde(rename = "file_remove")]
     FileRemove { path: String },
+}
+
+/// Request sent from the WS bridge to the headless client's terminal worker.
+pub enum TerminalOp {
+    Exec { command: String, timeout_ms: u64 },
+    Open { rows: i32, cols: i32 },
+    Write { data: String },
+    Read { timeout_ms: u64 },
+    Close,
+}
+
+pub struct TerminalOpRequest {
+    pub op: TerminalOp,
+    pub reply: tokio::sync::oneshot::Sender<serde_json::Value>,
 }
 
 /// Request sent from the WS bridge to the headless client's file-transfer worker.
@@ -397,21 +449,28 @@ pub struct WsBridge {
     pointer: Arc<RwLock<(i32, i32)>>,
     held: Arc<Mutex<Vec<String>>>,
     clipboard_text: Arc<RwLock<String>>,
+    clipboard_image_b64: Arc<RwLock<Option<String>>>,
+    active_display: Arc<RwLock<i32>>,
     frame_decode_tx: Arc<Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), String>>>>>>,
     frame_decode_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Result<(), String>>>>>>,
     file_op_tx: Arc<Mutex<Option<mpsc::UnboundedSender<FileOpRequest>>>>,
     file_op_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<FileOpRequest>>>>,
+    terminal_op_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TerminalOpRequest>>>>,
+    terminal_op_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<TerminalOpRequest>>>>,
 }
 
 impl WsBridge {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (ftx, frx) = mpsc::unbounded_channel();
+        let (ttx, trx) = mpsc::unbounded_channel();
         Self {
             frame_decode_tx: Arc::new(Mutex::new(Some(tx))),
             frame_decode_rx: Arc::new(Mutex::new(Some(rx))),
             file_op_tx: Arc::new(Mutex::new(Some(ftx))),
             file_op_rx: Arc::new(Mutex::new(Some(frx))),
+            terminal_op_tx: Arc::new(Mutex::new(Some(ttx))),
+            terminal_op_rx: Arc::new(Mutex::new(Some(trx))),
             command_tx: Arc::new(Mutex::new(None)),
             screen_sizes: Arc::new(RwLock::new(HashMap::new())),
             peer_platform: Arc::new(RwLock::new(Platform::Unknown)),
@@ -423,7 +482,17 @@ impl WsBridge {
             pointer: Arc::new(RwLock::new((0, 0))),
             held: Arc::new(Mutex::new(Vec::new())),
             clipboard_text: Arc::new(RwLock::new(String::new())),
+            clipboard_image_b64: Arc::new(RwLock::new(None)),
+            active_display: Arc::new(RwLock::new(0)),
         }
+    }
+
+    pub fn set_active_display(&self, idx: i32) {
+        *self.active_display.write().unwrap() = idx;
+    }
+
+    pub fn get_active_display(&self) -> i32 {
+        *self.active_display.read().unwrap()
     }
 
     pub fn set_clipboard_text(&self, text: String) {
@@ -432,6 +501,31 @@ impl WsBridge {
 
     pub fn get_clipboard_text(&self) -> String {
         self.clipboard_text.read().unwrap().clone()
+    }
+
+    pub fn set_clipboard_image_b64(&self, b64: Option<String>) {
+        *self.clipboard_image_b64.write().unwrap() = b64;
+    }
+
+    pub fn get_clipboard_image_b64(&self) -> Option<String> {
+        self.clipboard_image_b64.read().unwrap().clone()
+    }
+
+    pub fn take_terminal_op_requests(&self) -> mpsc::UnboundedReceiver<TerminalOpRequest> {
+        self.terminal_op_rx.lock().unwrap().take().expect("terminal op requests are taken once")
+    }
+
+    pub fn request_terminal_op(&self, op: TerminalOp) -> Option<tokio::sync::oneshot::Receiver<serde_json::Value>> {
+        if self.terminal_op_rx.lock().unwrap().is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.terminal_op_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|t| t.send(TerminalOpRequest { op, reply: tx }).is_ok())
+            .map(|_| rx)
     }
 
     pub fn take_file_op_requests(&self) -> mpsc::UnboundedReceiver<FileOpRequest> {
@@ -576,7 +670,13 @@ impl WsBridge {
         } else {
             serde_json::Value::String(platform.to_string())
         };
-        let screen = self.get_screen_size(0).map(|(w, h)| serde_json::json!([w, h])).unwrap_or(serde_json::Value::Null);
+        let active = self.get_active_display().max(0) as usize;
+        let screen = self
+            .get_screen_size(active)
+            .or_else(|| self.get_screen_size(0))
+            .map(|(w, h)| serde_json::json!([w, h]))
+            .unwrap_or(serde_json::Value::Null);
+        let displays = self.get_peer_info().get("displays").cloned().unwrap_or(serde_json::Value::Null);
         let target_id = self.target_id.read().unwrap().clone();
         let server = self.server.read().unwrap().clone();
         let mut resp = serde_json::json!({
@@ -587,6 +687,8 @@ impl WsBridge {
             "direct": status.direct,
             "peer_platform": platform,
             "screen": screen,
+            "active_display": self.get_active_display(),
+            "displays": displays,
             "last_frame_age_ms": self.last_frame_age_ms(),
             "login_error": status.login_error.clone(),
         });
@@ -907,13 +1009,71 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                     }
                                     WsCommand::ClipboardGet => {
                                         let resp = if bridge.is_connected() {
-                                            serde_json::json!({
+                                            let mut v = serde_json::json!({
                                                 "type": "clipboard",
                                                 "text": bridge.get_clipboard_text(),
-                                            })
+                                            });
+                                            if let Some(img) = bridge.get_clipboard_image_b64() {
+                                                v["image_base64"] = serde_json::Value::String(img);
+                                            }
+                                            v
                                         } else {
                                             serde_json::json!({"type": "error", "message": "No active session"})
                                         };
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalExec { command, timeout_ms } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Exec {
+                                                command: command.clone(),
+                                                timeout_ms: timeout_ms.unwrap_or(15_000),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalOpen { rows, cols } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Open {
+                                                rows: rows.unwrap_or(24),
+                                                cols: cols.unwrap_or(80),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalWrite { data } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Write { data: data.clone() },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalRead { timeout_ms } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Read {
+                                                timeout_ms: timeout_ms.unwrap_or(1_500),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalClose => {
+                                        let resp = dispatch_terminal_op(&bridge, TerminalOp::Close).await;
                                         if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
                                             return;
                                         }
@@ -1064,6 +1224,22 @@ async fn dispatch_file_op(bridge: &WsBridge, op: FileOp) -> serde_json::Value {
         Ok(Ok(v)) => v,
         Ok(Err(_)) => serde_json::json!({"type": "error", "message": "File transfer worker stopped"}),
         Err(_) => serde_json::json!({"type": "error", "message": "File transfer timed out"}),
+    }
+}
+
+const TERMINAL_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn dispatch_terminal_op(bridge: &WsBridge, op: TerminalOp) -> serde_json::Value {
+    if !bridge.is_connected() {
+        return serde_json::json!({"type": "error", "message": "No active session"});
+    }
+    let Some(rx) = bridge.request_terminal_op(op) else {
+        return serde_json::json!({"type": "error", "message": "Terminal worker not available"});
+    };
+    match tokio::time::timeout(TERMINAL_OP_TIMEOUT, rx).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) => serde_json::json!({"type": "error", "message": "Terminal worker stopped"}),
+        Err(_) => serde_json::json!({"type": "error", "message": "Terminal operation timed out"}),
     }
 }
 

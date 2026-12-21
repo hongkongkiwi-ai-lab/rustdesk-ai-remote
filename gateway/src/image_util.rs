@@ -305,6 +305,36 @@ pub fn fit_dimensions(w: u32, h: u32, max_w: Option<u32>, max_h: Option<u32>) ->
     (nw, nh)
 }
 
+/// Compute percentage of mean absolute luminance difference (0.0..=100.0) between two base64
+/// images by comparing fast 160x90 grayscale thumbnails. Used by `wait_for_screen_change`.
+pub fn frame_diff_percent(a_b64: &str, b_b64: &str) -> Result<f64, ApiError> {
+    if a_b64 == b_b64 {
+        return Ok(0.0);
+    }
+    let a_raw = STANDARD
+        .decode(a_b64)
+        .map_err(|e| ApiError::internal(format!("diff base64 a: {e}")))?;
+    let b_raw = STANDARD
+        .decode(b_b64)
+        .map_err(|e| ApiError::internal(format!("diff base64 b: {e}")))?;
+    let a_img = image::load_from_memory(&a_raw)
+        .map_err(|e| ApiError::internal(format!("diff decode a: {e}")))?
+        .resize_exact(160, 90, FilterType::Nearest)
+        .to_luma8();
+    let b_img = image::load_from_memory(&b_raw)
+        .map_err(|e| ApiError::internal(format!("diff decode b: {e}")))?
+        .resize_exact(160, 90, FilterType::Nearest)
+        .to_luma8();
+    let sum: u64 = a_img
+        .as_raw()
+        .iter()
+        .zip(b_img.as_raw().iter())
+        .map(|(&x, &y)| x.abs_diff(y) as u64)
+        .sum();
+    let pixels = (160 * 90) as f64;
+    Ok((sum as f64 / (pixels * 255.0)) * 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -72,7 +72,8 @@ The password is sealed with XChaCha20-Poly1305 and never appears in argv, logs o
 ```
 
 Tools: `connect`, `list_sessions`, `session_status`, `screenshot`, `input`, `close_session`,
-`kill_all`, `reconnect`, `clipboard`, `file_transfer`, `recording`, `list_devices`.
+`kill_all`, `reconnect`, `clipboard`, `file_transfer`, `recording`, `list_devices`,
+`switch_display`, `terminal`, `system_action`, `wait_for_screen_change`.
 
 ### 4. Streamable HTTP MCP, Docker, and Apple Containers
 
@@ -103,13 +104,12 @@ RDAI_TOKEN="$(openssl rand -hex 32)" ./docker/apple-container.sh start --config 
 
 ### Enhancements in this fork
 
-- **Streamable HTTP MCP (`--mcp-http`)**: Native `rmcp` Streamable HTTP transport at `/mcp` (combinable with `--http` REST API) plus unauthenticated `/healthz` for container orchestrators.
+- **Streamable HTTP MCP (`--mcp-http`) & Built-in TLS**: Native `rmcp` Streamable HTTP transport at `/mcp`, optional native Rustls HTTPS (`--tls-cert` + `--tls-key`), unauthenticated `/healthz`, Prometheus `/metrics`, and real-time SSE `/events`.
 - **Multi-arch OCI containers (Docker & Apple Containers)**: [`Containerfile`](Containerfile), [`docker/Dockerfile.prebuilt`](docker/Dockerfile.prebuilt), [`docker/docker-compose.yml`](docker/docker-compose.yml), [`docker/apple-container.sh`](docker/apple-container.sh), and GitHub Actions workflow [`.github/workflows/rd-mcp-release.yml`](.github/workflows/rd-mcp-release.yml) publishing `linux/amd64` + `linux/arm64` precompiled tarballs and GHCR images.
-- **Per-agent device permissions (`[[agents]]`)**: Per-agent bearer tokens (`token_env` or `token_sha256`, or `--mcp --agent <name>` on stdio), glob device allowlists (`win-qa-*`), read-only mode (`allow_input = false`), capability gates (`allow_ad_hoc`, `allow_clipboard`, `allow_file_transfer`, `allow_kill_all`), session ownership isolation, `max_sessions` quotas, and `list_devices`. See [`docker/rd-mcp.example.toml`](docker/rd-mcp.example.toml).
-- **Automatic reconnection with state verification**: `--auto-reconnect` (or per-session `auto_reconnect: true`) respawns a fresh client with exponential backoff, verifies target identity and detects screen/platform changes (`reconnect_count`, `verified_at`, `state_changed_on_reconnect`), never replaying in-flight commands; plus on-demand `reconnect` tool / `POST /sessions/{id}/reconnect`.
-- **Screenshot resizing, cropping & compression**: `max_width`, `max_height`, `format` (`jpeg` | `png` | `webp`), `quality` (`1..=100`), `crop` (`{x, y, width, height}`), `grayscale`, and gateway-wide defaults (`--screenshot-max-width`, `--screenshot-quality`).
-- **Clipboard & file transfer**: `clipboard` (`get`/`set`) and `file_transfer` (`list`/`download`/`upload`/`mkdir`/`remove`, enforced against `--max-file-transfer-bytes`) in both `rd-mcp` and `headless-client`.
-- **Session recording for QA evidence**: `recording` (`start`/`stop`/`status`), `record: true`, or `--record-all` writes `manifest.json`, `events.jsonl` (redacting typed text and clipboard contents), saved `frames/`, a self-contained dark-mode `report.html` timeline, and optional `session.mp4` (`--record-video`).
+- **Per-agent device permissions, guardrails & RustDesk Pro/API auth**: `[[agents]]` RBAC (`token_env`/`token_sha256`, `--mcp --agent <name>`), glob device allowlists, read-only mode, `allow_terminal`/`allow_system_actions`, `max_sessions`, `max_inputs_per_minute` rate limiting, `blocked_hotkeys`, `approval_webhook` human-in-the-loop gate, and optional `--rustdesk-api-url` (`/api/currentUser` auth + `/api/ab` address book sync). See [`docker/rd-mcp.example.toml`](docker/rd-mcp.example.toml).
+- **Automatic reconnection, state verification & restart persistence**: `--auto-reconnect` with exponential backoff, target verification, screen/platform change detection, on-demand `reconnect`, and `--sessions-state-file` persisting non-secret session metadata across restarts.
+- **Full RustDesk protocol coverage**: Multi-codec capture (VP9, VP8, AV1, H.264, H.265), multi-monitor `switch_display`, native `ConnType::TERMINAL` PTY (`terminal`), `system_action` (`lock_screen`, `ctrl_alt_del`, `restart`, Wake-on-LAN `wol`), direct-IP targets (`ip[:port]`), OS-account login + 2FA TOTP (`--auth-json-stdin`), text + PNG image `clipboard`, and `file_transfer`.
+- **Agent vision & QA evidence**: `screenshot` resizing/cropping/grayscale/WebP/JPEG quality, compound `input` + `screenshot_after_ms`, `wait_for_screen_change` visual diff polling, and `recording` (`manifest.json`, secret-redacted `events.jsonl`, `frames/`, periodic `--record-interval-ms` timelapse, `report.html`, optional `session.mp4`).
 
 Or use the HTTP API:
 

@@ -472,3 +472,228 @@ fn mcp_config_http_snippet() {
     assert_eq!(v["mcpServers"]["rd-mcp"]["url"], "http://127.0.0.1:9090/mcp");
     assert_eq!(v["mcpServers"]["rd-mcp"]["headers"]["Authorization"], "Bearer ${RDAI_TOKEN}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn display_terminal_system_actions_image_clipboard_metrics_and_direct_ip() {
+    let mut h = Harness::start_with(74, &["--metrics-public"], false, Some(common::TOKEN)).await;
+    h.set_state("connected");
+
+    // 1. Direct IP target needs no rendezvous server
+    let created = h
+        .create_full(&json!({"target_id": "192.168.1.50:21118", "password": "pw"}))
+        .await;
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["server"], "");
+    h.wait_get(&id, "connected", Duration::from_secs(5)).await;
+
+    // 2. Multi-monitor switch_display
+    let sd = h
+        .ok("POST", &format!("/sessions/{id}/display"), Some(&json!({"display": 1})))
+        .await;
+    assert_eq!(sd["display"], 1);
+
+    // 3. Native terminal exec + interactive PTY open/write/read/close
+    let ex = h
+        .ok("POST", &format!("/sessions/{id}/terminal"), Some(&json!({"action": "exec", "command": "uname -a"})))
+        .await;
+    assert_eq!(ex["exit_code"], 0, "{ex}");
+    assert!(ex["output"].as_str().unwrap().contains("uname -a"), "{ex}");
+
+    h.ok("POST", &format!("/sessions/{id}/terminal"), Some(&json!({"action": "open", "rows": 30, "cols": 100}))).await;
+    h.ok("POST", &format!("/sessions/{id}/terminal"), Some(&json!({"action": "write", "data": "hello-pty"}))).await;
+    let rd = h.ok("POST", &format!("/sessions/{id}/terminal"), Some(&json!({"action": "read"}))).await;
+    assert_eq!(rd["output"], "hello-pty");
+    h.ok("POST", &format!("/sessions/{id}/terminal"), Some(&json!({"action": "close"}))).await;
+
+    // 4. System actions (lock_screen) + Wake-on-LAN validation
+    let sys = h
+        .ok("POST", &format!("/sessions/{id}/system"), Some(&json!({"action": "lock_screen"})))
+        .await;
+    assert_eq!(sys["action"], "lock_screen");
+    let (st, _) = h
+        .http("POST", "/wol", Some(&json!({"mac": "not-a-mac"})), Some(common::TOKEN))
+        .await;
+    assert_eq!(st, 400);
+
+    // 5. Image clipboard (PNG base64)
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    h.ok("POST", &format!("/sessions/{id}/clipboard"), Some(&json!({"image_base64": png_b64}))).await;
+    let clip = h.ok("GET", &format!("/sessions/{id}/clipboard"), None).await;
+    assert_eq!(clip["image_base64"], png_b64);
+
+    // 6. Prometheus /metrics (public when --metrics-public is set)
+    let (st, m) = h.http("GET", "/metrics", None, None).await;
+    assert_eq!(st, 200);
+    let raw = m["_raw"].as_str().unwrap_or("");
+    assert!(raw.contains("rd_mcp_sessions_created_total 1"), "{raw}");
+    assert!(raw.contains("rd_mcp_terminal_ops_total 5"), "{raw}");
+    assert!(raw.contains("rd_mcp_system_actions_total 1"), "{raw}");
+
+    h.ok("POST", "/kill", None).await;
+    h.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_screen_change_detects_visual_delta() {
+    let color_file = std::env::temp_dir().join(format!("rd-mcp-color-{}.txt", std::process::id()));
+    std::fs::write(&color_file, "black").unwrap();
+
+    let dir = std::env::temp_dir().join(format!("rd-mcp-test-75-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_file = dir.join("mock.state");
+    let mock_log = dir.join("mock.log");
+    std::fs::write(&state_file, "connected").unwrap();
+    std::fs::write(&mock_log, "").unwrap();
+    let command = format!(
+        "{} --id {{target_id}} [-s {{server}}] [-k {{key}}] --ws-port {{ws_port}} --ws-bind {{ws_bind}} --parent-pid {{gateway_pid}}",
+        common::MOCK
+    );
+    let mut gateway = std::process::Command::new(common::GATEWAY)
+        .args([
+            "--listen", "127.0.0.1:0",
+            "--client-command", &command,
+            "--ws-port-range", "28500-28509",
+            "--poll-connecting-ms", "100",
+            "--poll-connected-ms", "100",
+            "--default-server", common::SERVER,
+        ])
+        .env("RDAI_TOKEN", common::TOKEN)
+        .env("MOCK_STATE_FILE", &state_file)
+        .env("MOCK_LOG_FILE", &mock_log)
+        .env("MOCK_SCREEN_COLOR_FILE", &color_file)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    use std::io::BufRead;
+    std::io::BufReader::new(gateway.stdout.take().unwrap()).read_line(&mut first).unwrap();
+    let addr: std::net::SocketAddr = first.trim().strip_prefix("LISTENING ").unwrap().parse().unwrap();
+    let h = Harness { gateway, dir, addr, state_file, mock_log };
+
+    let created = h.create("750000001").await;
+    let id = created["id"].as_str().unwrap().to_string();
+    h.wait_get(&id, "connected", Duration::from_secs(5)).await;
+
+    // Flip the mock screen from black -> white after 150ms while wait_screen_change is polling.
+    let cf = color_file.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = std::fs::write(&cf, "white");
+    });
+
+    let res = h
+        .ok(
+            "POST",
+            &format!("/sessions/{id}/wait_screen_change"),
+            Some(&json!({"timeout_s": 5, "poll_ms": 80, "min_diff_percent": 50.0})),
+        )
+        .await;
+    assert_eq!(res["changed"], true, "{res}");
+    assert!(res["diff_percent"].as_f64().unwrap() > 50.0, "{res}");
+    let _ = std::fs::remove_file(&color_file);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guardrails_rate_limit_blocked_hotkeys_approval_webhook_and_rustdesk_api() {
+    // Spin up a tiny mock HTTP server acting as BOTH a RustDesk Pro API AND an approval webhook!
+    use axum::{Router, routing::{get, post}, Json};
+    let mock_app = Router::new()
+        .route("/api/currentUser", post(|| async {
+            Json(json!({"name": "alice", "is_admin": false}))
+        }))
+        .route("/api/ab", get(|| async {
+            Json(json!({"peers": [{"id": "760000099", "alias": "alice-workstation", "hostname": "alice-pc", "platform": "Linux", "tags": ["dev"]}]}))
+        }))
+        .route("/approve-deny", post(|| async {
+            Json(json!({"approved": false, "reason": "human rejected"}))
+        }))
+        .route("/approve-ok", post(|| async {
+            Json(json!({"approved": true}))
+        }));
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let sha = |s: &str| -> String {
+        rd_mcp::policy::sha256_bytes(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let bot_token = "guard-bot-token";
+    let cfg_dir = std::env::temp_dir().join(format!("rd-mcp-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("guard.toml");
+    let state_file = cfg_dir.join("sessions.json");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+rustdesk_api_url = "http://{mock_addr}"
+sessions_state_file = "{}"
+
+[[agents]]
+name = "guarded-bot"
+token_sha256 = "{}"
+devices = ["*"]
+allow_ad_hoc = true
+allow_input = true
+allow_terminal = true
+allow_system_actions = true
+max_inputs_per_minute = 2
+blocked_hotkeys = ["ctrl+alt+delete", "alt+f4"]
+approval_webhook = "http://{mock_addr}/approve-deny"
+"#,
+            state_file.display(),
+            sha(bot_token),
+        ),
+    )
+    .unwrap();
+
+    let mut h = Harness::start(76, &["--config", cfg_path.to_str().unwrap()]).await;
+    h.set_state("connected");
+
+    // 1. RustDesk Pro API token authenticates as `alice` and lists her address book!
+    let (st, devs) = h.http("GET", "/devices", None, Some("rustdesk-pro-user-token")).await;
+    assert_eq!(st, 200, "{devs}");
+    assert_eq!(devs["devices"][0]["name"], "alice-workstation", "{devs}");
+    assert_eq!(devs["devices"][0]["source"], "rustdesk_api", "{devs}");
+
+    // 2. Guarded bot: blocked hotkey -> 403, rate limit (2/min) -> 3rd input 429, approval webhook -> 403
+    let (st, s) = h
+        .http("POST", "/sessions", Some(&json!({"target_id": "760000001", "password": "pw"})), Some(bot_token))
+        .await;
+    assert_eq!(st, 201, "{s}");
+    let id = s["id"].as_str().unwrap().to_string();
+    h.wait_get(&id, "connected", Duration::from_secs(5)).await;
+
+    // Session state was persisted to sessions.json without secrets
+    let persisted = std::fs::read_to_string(&state_file).unwrap();
+    assert!(persisted.contains("760000001") && persisted.contains("guarded-bot") && !persisted.contains("\"pw\""));
+
+    let (st, _) = h
+        .http("POST", &format!("/sessions/{id}/input"), Some(&json!({"type": "hotkey", "key": "del", "modifiers": ["ctrl", "alt"]})), Some(bot_token))
+        .await;
+    assert_eq!(st, 403);
+
+    let (st1, _) = h.http("POST", &format!("/sessions/{id}/input"), Some(&json!({"type": "click", "x": 1, "y": 1})), Some(bot_token)).await;
+    let (st2, _) = h.http("POST", &format!("/sessions/{id}/input"), Some(&json!({"type": "click", "x": 2, "y": 2})), Some(bot_token)).await;
+    let (st3, _) = h.http("POST", &format!("/sessions/{id}/input"), Some(&json!({"type": "click", "x": 3, "y": 3})), Some(bot_token)).await;
+    assert_eq!((st1, st2, st3), (200, 200, 429));
+
+    // Sensitive action (`terminal`) denied by approval_webhook
+    let (st, deny) = h
+        .http("POST", &format!("/sessions/{id}/terminal"), Some(&json!({"action": "exec", "command": "id"})), Some(bot_token))
+        .await;
+    assert_eq!(st, 403, "{deny}");
+    assert!(deny["error"].as_str().unwrap().contains("human rejected"), "{deny}");
+
+    h.ok("POST", "/kill", None).await;
+    h.stop();
+    mock_handle.abort();
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+

@@ -30,16 +30,25 @@ use zeroize::Zeroizing;
 
 use crate::client::{self, ClientError, Ws};
 use crate::config::{
-    expand_command, normalize_server, validate_server, validate_target_id, Config, LaunchSpec,
-    PASSWORD_STDIN_FLAG,
+    expand_command, is_direct_ip, normalize_server, validate_server, validate_target_id, Config,
+    LaunchSpec, PASSWORD_STDIN_FLAG,
 };
 use crate::devices::{self, DeviceError};
 use crate::error::ApiError;
 use crate::image_util::{self, ScreenshotOptions};
 use crate::lease::{Expiry, Lease};
-use crate::policy::{AgentIdentity, PolicyRegistry};
+use crate::metrics::Telemetry;
+use crate::policy::{check_approval_webhook, AgentIdentity, InputRateLimiter, PolicyRegistry};
 use crate::recording::{RecordingMeta, SessionRecorder};
+use crate::rustdesk_api::RustDeskApiClient;
 use crate::session::{ConnState, SessionInfo};
+use crate::state_store::{PersistedSession, SessionStateStore};
+use crate::wol;
+
+/// Flag that makes headless-client read a structured JSON auth line from stdin.
+const AUTH_JSON_STDIN_FLAG: &str = "--auth-json-stdin";
+/// Time for terminal operations.
+pub(crate) const TERMINAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Time the client gets to answer `release_all` before it is terminated anyway.
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -100,6 +109,24 @@ enum ReconnectSecret {
     AdHoc(Option<Zeroizing<String>>),
 }
 
+/// Extra optional RustDesk target auth credentials (never logged, zeroized on drop).
+#[derive(Clone, Default)]
+struct ExtraAuth {
+    os_username: Option<String>,
+    os_password: Option<Zeroizing<String>>,
+    totp: Option<Zeroizing<String>>,
+    access_token: Option<Zeroizing<String>>,
+}
+
+impl ExtraAuth {
+    fn has_any(&self) -> bool {
+        self.os_username.as_deref().is_some_and(|s| !s.is_empty())
+            || self.os_password.as_deref().is_some_and(|s| !s.is_empty())
+            || self.totp.as_deref().is_some_and(|s| !s.is_empty())
+            || self.access_token.as_deref().is_some_and(|s| !s.is_empty())
+    }
+}
+
 struct ReconnectSpec {
     cfg: Config,
     ports: Arc<PortAllocator>,
@@ -107,10 +134,13 @@ struct ReconnectSpec {
     server: Option<String>,
     key: Option<String>,
     secret: ReconnectSecret,
+    extra_auth: ExtraAuth,
     auto_reconnect: bool,
     max_attempts: u32,
     backoff_ms: u64,
     max_backoff_ms: u64,
+    telemetry: Arc<Telemetry>,
+    state_store: Arc<SessionStateStore>,
 }
 
 impl ReconnectSpec {
@@ -140,14 +170,31 @@ impl ReconnectSpec {
         };
         let mut argv = expand_command(self.cfg.client_command(), &spec)
             .map_err(|e| format!("bad --client-command: {e}"))?;
-        let use_stdin = password.is_some();
-        if use_stdin && !argv.iter().any(|a| a == PASSWORD_STDIN_FLAG) {
+        let use_json_auth = self.extra_auth.has_any();
+        let use_stdin = use_json_auth || password.is_some();
+        if use_json_auth {
+            if !argv.iter().any(|a| a == AUTH_JSON_STDIN_FLAG) {
+                argv.push(AUTH_JSON_STDIN_FLAG.to_string());
+            }
+        } else if password.is_some() && !argv.iter().any(|a| a == PASSWORD_STDIN_FLAG) {
             argv.push(PASSWORD_STDIN_FLAG.to_string());
         }
         let mut child = spawn_client(&argv, use_stdin)
             .await
             .map_err(|e| format!("failed to launch client: {e}"))?;
-        if let Some(pw) = password.as_deref() {
+        if use_json_auth {
+            let line = Zeroizing::new(
+                json!({
+                    "password": password.as_deref().map(String::as_str).unwrap_or(""),
+                    "os_username": self.extra_auth.os_username.as_deref().unwrap_or(""),
+                    "os_password": self.extra_auth.os_password.as_deref().map(String::as_str).unwrap_or(""),
+                    "totp": self.extra_auth.totp.as_deref().map(String::as_str).unwrap_or(""),
+                    "access_token": self.extra_auth.access_token.as_deref().map(String::as_str).unwrap_or(""),
+                })
+                .to_string(),
+            );
+            send_password_on_stdin(&mut child, &line);
+        } else if let Some(pw) = password.as_deref() {
             send_password_on_stdin(&mut child, pw);
         }
         if let Some(stderr) = child.stderr.take() {
@@ -179,6 +226,7 @@ enum Cmd {
 pub struct Session {
     info: Arc<Mutex<SessionInfo>>,
     recorder: Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    ws_port: Arc<AtomicU16>,
     tx: mpsc::Sender<Cmd>,
 }
 
@@ -197,6 +245,15 @@ pub struct CreateBody {
     pub key: Option<String>,
     /// `host` (= `host:21116`) or `host:port`. Overrides the device's server. Empty = not given.
     pub server: Option<String>,
+    /// Optional OS account username for targets configured with OS-account login.
+    #[serde(default)]
+    pub os_username: Option<String>,
+    /// Optional OS account password (passed via `--auth-json-stdin`, never logged).
+    #[serde(default)]
+    pub os_password: Option<String>,
+    /// Optional 2FA TOTP code (passed via `--auth-json-stdin`, never logged).
+    #[serde(default)]
+    pub totp: Option<String>,
     /// Override gateway default for automatic reconnection on unexpected disconnect.
     #[serde(default)]
     pub auto_reconnect: Option<bool>,
@@ -206,6 +263,39 @@ pub struct CreateBody {
     /// Override gateway default for QA session recording.
     #[serde(default)]
     pub record: Option<bool>,
+    /// Optional periodic timelapse screenshot interval in ms during recording.
+    #[serde(default)]
+    pub record_interval_ms: Option<u64>,
+}
+
+/// Terminal operation requested through REST or MCP.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TerminalRequest {
+    /// One of `exec`, `open`, `write`, `read`, `close`.
+    pub action: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub rows: Option<i32>,
+    #[serde(default)]
+    pub cols: Option<i32>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// System/power action requested through REST or MCP.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SystemActionRequest {
+    /// One of `lock_screen`, `ctrl_alt_del`, `restart`, `wol`.
+    pub action: String,
+    /// Target MAC address for Wake-on-LAN (`action = "wol"`).
+    #[serde(default)]
+    pub mac: Option<String>,
+    /// Optional UDP broadcast address for WOL (default `255.255.255.255:9`).
+    #[serde(default)]
+    pub broadcast: Option<String>,
 }
 
 /// File transfer operation requested through REST or MCP.
@@ -226,6 +316,10 @@ pub struct FileTransferRequest {
 pub struct Manager {
     cfg: Config,
     policy: PolicyRegistry,
+    rate_limiter: InputRateLimiter,
+    telemetry: Arc<Telemetry>,
+    state_store: Arc<SessionStateStore>,
+    rustdesk_api: Option<RustDeskApiClient>,
     ports: Arc<PortAllocator>,
     next_id: AtomicU64,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -235,9 +329,18 @@ impl Manager {
     pub fn new(cfg: Config) -> Result<Self, String> {
         let ws_ports = cfg.ws_ports()?;
         let policy = PolicyRegistry::build(&cfg.token, &cfg.agents)?;
+        let rustdesk_api = match cfg.rustdesk_api_url.as_deref() {
+            Some(url) => Some(RustDeskApiClient::new(url)?),
+            None => None,
+        };
+        let state_store = Arc::new(SessionStateStore::load(cfg.sessions_state_file.clone()));
         Ok(Manager {
             cfg,
             policy,
+            rate_limiter: InputRateLimiter::default(),
+            telemetry: Arc::new(Telemetry::new()),
+            state_store,
+            rustdesk_api,
             ports: Arc::new(PortAllocator::new(ws_ports)),
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
@@ -250,6 +353,18 @@ impl Manager {
 
     pub fn policy(&self) -> &PolicyRegistry {
         &self.policy
+    }
+
+    pub fn telemetry(&self) -> &Arc<Telemetry> {
+        &self.telemetry
+    }
+
+    pub fn rustdesk_api(&self) -> Option<&RustDeskApiClient> {
+        self.rustdesk_api.as_ref()
+    }
+
+    pub async fn active_session_count(&self) -> usize {
+        self.sessions.lock().await.len()
     }
 
     /// Launch a client process and start supervising it (admin identity).
@@ -276,30 +391,57 @@ impl Manager {
         // Enforce device ACL or ad-hoc permission before touching the device store.
         let mut device = None;
         let mut password = body.password.clone();
+        let mut api_target_id: Option<String> = None;
         if let Some(name) = body.device.as_deref() {
             if body.password.is_some() || body.target_id.is_some() {
                 return Err(ApiError::bad_request(
                     "device cannot be combined with password or target_id: both come from the device store (server and key may be given to override)",
                 ));
             }
-            actor.can_access_device(name)?;
-            let store = open_store(&self.cfg).map_err(device_error)?;
-            let d = store.get(name).map_err(device_error)?;
-            password = Some(store.password(&d).map_err(device_error)?.as_str().to_string());
-            device = Some(d);
-        } else {
-            actor.can_ad_hoc()?;
+            if let Err(e) = actor.can_access_device(name) {
+                self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+            let local_res = open_store(&self.cfg).and_then(|store| {
+                let d = store.get(name)?;
+                let pw = store.password(&d)?;
+                Ok((d, pw.as_str().to_string()))
+            });
+            match local_res {
+                Ok((d, pw)) => {
+                    password = Some(pw);
+                    device = Some(d);
+                }
+                Err(DeviceError::NotFound) => {
+                    // Fall back to RustDesk Server Pro / rustdesk-api address book if caller is a RustDeskUser.
+                    if let (Some(api), Some(tok)) = (self.rustdesk_api.as_ref(), actor.rustdesk_access_token()) {
+                        let peers = api.list_address_book(tok).await.map_err(ApiError::upstream)?;
+                        if let Some(peer) = peers.into_iter().find(|p| p.name == name || p.target_id == name) {
+                            api_target_id = Some(peer.target_id);
+                        } else {
+                            return Err(device_error(DeviceError::NotFound));
+                        }
+                    } else {
+                        return Err(device_error(DeviceError::NotFound));
+                    }
+                }
+                Err(e) => return Err(device_error(e)),
+            }
+        } else if let Err(e) = actor.can_ad_hoc() {
+            self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
         }
 
-        let target_id = match device.as_ref() {
-            Some(d) => d.target_id.clone(),
-            None => body
+        let target_id = match (device.as_ref(), api_target_id) {
+            (Some(d), _) => d.target_id.clone(),
+            (None, Some(tid)) => tid,
+            (None, None) => body
                 .target_id
                 .clone()
                 .ok_or_else(|| ApiError::bad_request("target_id is required (or device, to use the device store)"))?,
         };
         validate_target_id(&target_id).map_err(ApiError::bad_request)?;
-        let server = self.resolve_server(body.server.as_deref(), device.as_ref())?;
+        let server = self.resolve_server(&target_id, body.server.as_deref(), device.as_ref())?;
         // A per-session value overrides the device's and the configured default; none means no key.
         let own_key = body.key.or_else(|| device.as_ref().and_then(|d| (!d.key.is_empty()).then(|| d.key.clone())));
         // `--default-key` belongs with `--default-server`. For a session on RustDesk's public
@@ -315,6 +457,12 @@ impl Manager {
                 return Err(ApiError::bad_request("password contains a NUL byte"));
             }
         }
+        let extra_auth = ExtraAuth {
+            os_username: body.os_username.clone(),
+            os_password: body.os_password.clone().map(Zeroizing::new),
+            totp: body.totp.clone().map(Zeroizing::new),
+            access_token: actor.rustdesk_access_token().map(|s| Zeroizing::new(s.to_string())),
+        };
         let ws_port = self
             .ports
             .alloc()
@@ -330,14 +478,31 @@ impl Manager {
         };
         let mut argv = expand_command(self.cfg.client_command(), &spec)
             .map_err(|e| ApiError::internal(format!("bad --client-command: {e}")))?;
-        let use_stdin = password.is_some();
-        if use_stdin && !argv.iter().any(|a| a == PASSWORD_STDIN_FLAG) {
+        let use_json_auth = extra_auth.has_any();
+        let use_stdin = use_json_auth || password.is_some();
+        if use_json_auth {
+            if !argv.iter().any(|a| a == AUTH_JSON_STDIN_FLAG) {
+                argv.push(AUTH_JSON_STDIN_FLAG.to_string());
+            }
+        } else if password.is_some() && !argv.iter().any(|a| a == PASSWORD_STDIN_FLAG) {
             argv.push(PASSWORD_STDIN_FLAG.to_string());
         }
         let mut child = spawn_client(&argv, use_stdin)
             .await
             .map_err(|e| ApiError::internal(format!("failed to launch client: {e}")))?;
-        if let Some(pw) = password.as_deref() {
+        if use_json_auth {
+            let line = Zeroizing::new(
+                json!({
+                    "password": password.as_deref().unwrap_or(""),
+                    "os_username": extra_auth.os_username.as_deref().unwrap_or(""),
+                    "os_password": extra_auth.os_password.as_deref().map(String::as_str).unwrap_or(""),
+                    "totp": extra_auth.totp.as_deref().map(String::as_str).unwrap_or(""),
+                    "access_token": extra_auth.access_token.as_deref().map(String::as_str).unwrap_or(""),
+                })
+                .to_string(),
+            );
+            send_password_on_stdin(&mut child, &line);
+        } else if let Some(pw) = password.as_deref() {
             send_password_on_stdin(&mut child, pw);
         }
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -348,11 +513,12 @@ impl Manager {
         let auto_reconnect = body.auto_reconnect.unwrap_or(self.cfg.auto_reconnect);
         let max_reconnect_attempts = body.max_reconnect_attempts.unwrap_or(self.cfg.max_reconnect_attempts);
         let record_now = body.record.unwrap_or(self.cfg.record_all);
+        let record_interval_ms = body.record_interval_ms.unwrap_or(self.cfg.record_interval_ms);
 
-        let device_name = device.map(|d| d.name);
+        let device_name = device.map(|d| d.name).or_else(|| body.device.clone());
         let reconnect_secret = match &device_name {
-            Some(name) => ReconnectSecret::DeviceStore(name.clone()),
-            None => ReconnectSecret::AdHoc(password.map(Zeroizing::new)),
+            Some(name) if body.password.is_none() => ReconnectSecret::DeviceStore(name.clone()),
+            _ => ReconnectSecret::AdHoc(password.map(Zeroizing::new)),
         };
         let reconnect_spec = ReconnectSpec {
             cfg: self.cfg.clone(),
@@ -361,19 +527,24 @@ impl Manager {
             server: server.clone(),
             key: key.clone(),
             secret: reconnect_secret,
+            extra_auth,
             auto_reconnect,
             max_attempts: max_reconnect_attempts,
             backoff_ms: self.cfg.reconnect_backoff_ms.max(50),
             max_backoff_ms: self.cfg.reconnect_max_backoff_ms.max(self.cfg.reconnect_backoff_ms.max(50)),
+            telemetry: self.telemetry.clone(),
+            state_store: self.state_store.clone(),
         };
 
+        let created_ms = crate::timeutil::now_ms();
+        let owner_agent = actor.agent_name().map(str::to_string);
         let recorder_opt = if record_now {
             let meta = RecordingMeta {
                 session_id: id.clone(),
                 target_id: target_id.clone(),
                 device: device_name.clone(),
                 server: server.clone().unwrap_or_default(),
-                agent: actor.agent_name().map(str::to_string),
+                agent: owner_agent.clone(),
             };
             Some(
                 SessionRecorder::start(&self.cfg.recordings_dir_path(), meta, self.cfg.record_video)
@@ -396,10 +567,10 @@ impl Manager {
             target_id: target_id.clone(),
             server: server.clone().unwrap_or_default(),
             key,
-            device: device_name,
-            owner_agent: actor.agent_name().map(str::to_string),
+            device: device_name.clone(),
+            owner_agent: owner_agent.clone(),
             pid: child.id(),
-            created_ms: crate::timeutil::now_ms(),
+            created_ms,
             state: ConnState::Connecting,
             last_status: None,
             status_error: None,
@@ -418,6 +589,7 @@ impl Manager {
             state_changed_on_reconnect: None,
             recording: recording_view,
         }));
+        let ws_port_cell = Arc::new(AtomicU16::new(ws_port));
         let (tx, rx) = mpsc::channel(32);
         let poll_connecting = Duration::from_millis(self.cfg.poll_connecting_ms.max(50));
         let poll_connected = Duration::from_millis(self.cfg.poll_connected_ms.max(poll_connecting.as_millis() as u64));
@@ -426,29 +598,57 @@ impl Manager {
             info.clone(),
             recorder.clone(),
             Some(reconnect_spec),
-            ws_port,
+            ws_port_cell.clone(),
+            self.telemetry.clone(),
             poll_connecting,
             poll_connected,
             rx,
         ));
         let session = Arc::new(Session {
             info: info.clone(),
-            recorder,
-            tx,
+            recorder: recorder.clone(),
+            ws_port: ws_port_cell,
+            tx: tx.clone(),
         });
-        self.sessions.lock().await.insert(id.clone(), session);
+        self.sessions.lock().await.insert(id.clone(), session.clone());
+        self.state_store.upsert(PersistedSession {
+            ws_port,
+            target_id: target_id.clone(),
+            server: server.clone().unwrap_or_default(),
+            device: device_name,
+            owner_agent: owner_agent.clone(),
+            created_ms,
+            auto_reconnect,
+            max_reconnect_attempts,
+        });
+        if record_now && record_interval_ms > 0 {
+            spawn_timelapse_task(session, Duration::from_millis(record_interval_ms));
+        }
+        self.telemetry.sessions_created.fetch_add(1, Ordering::Relaxed);
+        self.telemetry.emit(
+            "session_created",
+            Some(&id),
+            owner_agent.as_deref(),
+            json!({"target_id": target_id, "auto_reconnect": auto_reconnect}),
+        );
         let pid = info.lock().await.pid;
         info!(session = %id, target = %target_id, ?pid, ws_port, auto_reconnect, "session created");
         let view = info.lock().await.view(now);
         Ok(view)
     }
 
-    fn resolve_server(&self, request: Option<&str>, device: Option<&devices::Device>) -> Result<Option<String>, ApiError> {
+    fn resolve_server(
+        &self,
+        target_id: &str,
+        request: Option<&str>,
+        device: Option<&devices::Device>,
+    ) -> Result<Option<String>, ApiError> {
         let given = request.filter(|s| !s.trim().is_empty());
         let server = match (given, device) {
             (Some(s), _) => Some(normalize_server(s.trim())),
             (None, Some(d)) if d.server.is_empty() => None,
             (None, Some(d)) => Some(normalize_server(&d.server)),
+            (None, None) if is_direct_ip(target_id) => None,
             (None, None) => match self.cfg.default_server.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(s) => Some(normalize_server(s.trim())),
                 None => {
@@ -506,47 +706,86 @@ impl Manager {
         Ok(view)
     }
 
-    /// List named devices from the device store that `actor` is permitted to access.
-    /// Never creates the device store files if they do not exist yet, and never returns secrets.
-    pub fn list_devices_for(&self, actor: &AgentIdentity) -> Result<Value, ApiError> {
+    /// List named devices from the local device store (and RustDesk Pro/API address book if
+    /// authenticated as a `RustDeskUser`). Never creates store files and never returns secrets.
+    pub async fn list_devices_for(&self, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let mut items: Vec<Value> = Vec::new();
         let db = self.cfg.devices_db_path();
-        if !db.exists() {
-            return Ok(json!({ "devices": [] }));
-        }
-        let store = open_store(&self.cfg).map_err(device_error)?;
-        let all = store.list().map_err(device_error)?;
-        let allowed = actor.filter_devices(&all);
-        let items: Vec<Value> = allowed
-            .into_iter()
-            .map(|d| {
-                json!({
+        if db.exists() {
+            let store = open_store(&self.cfg).map_err(device_error)?;
+            let all = store.list().map_err(device_error)?;
+            for d in actor.filter_devices(&all) {
+                items.push(json!({
                     "name": d.name,
                     "target_id": d.target_id,
                     "server": d.server,
+                    "source": "device_store",
                     "created_at": d.created_at,
                     "updated_at": d.updated_at,
-                })
-            })
-            .collect();
+                }));
+            }
+        }
+        if let (Some(api), Some(tok)) = (self.rustdesk_api.as_ref(), actor.rustdesk_access_token()) {
+            if let Ok(peers) = api.list_address_book(tok).await {
+                for p in peers {
+                    items.push(json!({
+                        "name": p.name,
+                        "target_id": p.target_id,
+                        "hostname": p.hostname,
+                        "platform": p.platform,
+                        "tags": p.tags,
+                        "source": "rustdesk_api",
+                    }));
+                }
+            }
+        }
         Ok(json!({ "devices": items }))
     }
 
     async fn adopt(&self, ws_port: u16, reply: &Value, now: Instant) -> Value {
+        let persisted = self.state_store.get_port(ws_port);
         let target_id = reply.get("target_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let server = reply.get("server").and_then(Value::as_str).unwrap_or_default().to_string();
         let pid = listener_pid(ws_port);
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let ten_years = Duration::from_secs(10 * 365 * 86_400);
         let lease = Lease::new(self.cfg.idle_lease().unwrap_or(ten_years), self.cfg.hard_cap().unwrap_or(ten_years), now);
+        let (device, owner_agent, created_ms, auto_reconnect, max_reconnect_attempts) = match persisted {
+            Some(p) if p.target_id == target_id => (
+                p.device,
+                p.owner_agent,
+                p.created_ms,
+                p.auto_reconnect,
+                p.max_reconnect_attempts,
+            ),
+            _ => (None, None, crate::timeutil::now_ms(), false, 0),
+        };
+        // Device-store sessions restored from state_store can safely auto-reconnect because
+        // credentials are re-decrypted on demand from `devices.db`.
+        let reconnect_spec = device.as_ref().map(|dev_name| ReconnectSpec {
+            cfg: self.cfg.clone(),
+            ports: self.ports.clone(),
+            target_id: target_id.clone(),
+            server: (!server.is_empty()).then(|| server.clone()),
+            key: None,
+            secret: ReconnectSecret::DeviceStore(dev_name.clone()),
+            extra_auth: ExtraAuth::default(),
+            auto_reconnect,
+            max_attempts: max_reconnect_attempts,
+            backoff_ms: self.cfg.reconnect_backoff_ms.max(50),
+            max_backoff_ms: self.cfg.reconnect_max_backoff_ms.max(self.cfg.reconnect_backoff_ms.max(50)),
+            telemetry: self.telemetry.clone(),
+            state_store: self.state_store.clone(),
+        });
         let info = Arc::new(Mutex::new(SessionInfo {
             id: id.clone(),
             target_id,
             server,
             key: None,
-            device: None,
-            owner_agent: None,
+            device,
+            owner_agent,
             pid,
-            created_ms: crate::timeutil::now_ms(),
+            created_ms,
             state: ConnState::Connecting,
             last_status: None,
             status_error: None,
@@ -556,8 +795,8 @@ impl Manager {
             last_action_ms: None,
             expired: None,
             lease,
-            auto_reconnect: false,
-            max_reconnect_attempts: 0,
+            auto_reconnect: reconnect_spec.as_ref().is_some_and(|s| s.auto_reconnect),
+            max_reconnect_attempts,
             reconnect_count: 0,
             reconnect_attempts: 0,
             reconnected_ms: None,
@@ -566,8 +805,9 @@ impl Manager {
             recording: None,
         }));
         let recorder = Arc::new(std::sync::Mutex::new(None));
-        apply_status(&mut *info.lock().await, &recorder, reply.clone());
+        apply_status(&mut *info.lock().await, &recorder, &self.telemetry, reply.clone());
         let state = info.lock().await.state;
+        let ws_port_cell = Arc::new(AtomicU16::new(ws_port));
         let (tx, rx) = mpsc::channel(32);
         let poll_connecting = Duration::from_millis(self.cfg.poll_connecting_ms.max(50));
         let poll_connected = Duration::from_millis(self.cfg.poll_connected_ms.max(poll_connecting.as_millis() as u64));
@@ -575,8 +815,9 @@ impl Manager {
             Owned::Adopted(pid.and_then(AdoptedPid::new)),
             info.clone(),
             recorder.clone(),
-            None,
-            ws_port,
+            reconnect_spec,
+            ws_port_cell.clone(),
+            self.telemetry.clone(),
             poll_connecting,
             poll_connected,
             rx,
@@ -590,13 +831,21 @@ impl Manager {
             state = %state.as_str(),
             "adopted a client process left running by an earlier gateway"
         );
-        self.sessions.lock().await.insert(id, Arc::new(Session { info, recorder, tx }));
+        self.sessions.lock().await.insert(
+            id,
+            Arc::new(Session {
+                info,
+                recorder,
+                ws_port: ws_port_cell,
+                tx,
+            }),
+        );
         view
     }
 
     pub async fn adopt_running_clients(&self) -> usize {
         let (lo, hi) = self.ports.ws_ports;
-        let mut n = 0;
+        let mut adopted_ports = Vec::new();
         for port in lo..=hi {
             let found = match client::connect(port, PROBE_TIMEOUT).await {
                 Ok(mut ws) => match client::request(&mut ws, &json!({"type": "status"}), PROBE_TIMEOUT).await {
@@ -621,10 +870,11 @@ impl Manager {
             };
             if let Some(reply) = found {
                 self.adopt(port, &reply, Instant::now()).await;
-                n += 1;
+                adopted_ports.push(port);
             }
         }
-        n
+        self.state_store.retain_ports(&adopted_ports);
+        adopted_ports.len()
     }
 
     /// Forward one command to the client (admin identity).
@@ -650,7 +900,14 @@ impl Manager {
         now: Instant,
     ) -> Result<Value, ApiError> {
         if action.is_some() {
-            actor.can_input()?;
+            if let Err(e) = actor.check_input_guardrails(&value) {
+                self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+            if let Err(e) = self.rate_limiter.check(actor, now) {
+                self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
         }
         let s = self.get_for(id, actor).await?;
         {
@@ -677,6 +934,7 @@ impl Manager {
             Ok(v) => {
                 info.lease.renew(now);
                 if let Some(a) = action {
+                    self.telemetry.inputs_total.fetch_add(1, Ordering::Relaxed);
                     info.last_action = Some(a.to_string());
                     info.last_action_ms = Some(crate::timeutil::now_ms());
                     if let Ok(mut guard) = s.recorder.lock() {
@@ -711,6 +969,7 @@ impl Manager {
         let raw_reply = self.forward_for(id, cmd, timeout, None, actor, now).await?;
         let reply = image_util::postprocess_reply(raw_reply, &opts)?;
         if reply.get("type").and_then(Value::as_str) == Some("screenshot") {
+            self.telemetry.screenshots_total.fetch_add(1, Ordering::Relaxed);
             if let Ok(s) = self.get(id).await {
                 let rec_view = s
                     .recorder
@@ -745,36 +1004,233 @@ impl Manager {
         Ok(reply)
     }
 
-    /// Write text to the remote clipboard.
+    /// Write text and/or a base64 PNG image to the remote clipboard.
     pub async fn clipboard_set_for(
         &self,
         id: &str,
-        text: &str,
+        text: Option<&str>,
+        image_base64: Option<&str>,
         actor: &AgentIdentity,
         now: Instant,
     ) -> Result<Value, ApiError> {
-        actor.can_clipboard()?;
+        if let Err(e) = actor.can_clipboard() {
+            self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        if text.is_none() && image_base64.is_none() {
+            return Err(ApiError::bad_request("clipboard set requires text or image_base64"));
+        }
+        let mut cmd = json!({"type": "clipboard_set"});
+        let mut byte_len = 0usize;
+        if let Some(t) = text {
+            cmd["text"] = json!(t);
+            byte_len += t.len();
+        }
+        if let Some(img) = image_base64 {
+            let decoded = STANDARD
+                .decode(img)
+                .map_err(|e| ApiError::bad_request(format!("invalid image_base64: {e}")))?;
+            if decoded.len() > self.cfg.max_file_transfer_bytes {
+                return Err(ApiError::bad_request("clipboard image exceeds max_file_transfer_bytes"));
+            }
+            cmd["image_base64"] = json!(img);
+            byte_len += decoded.len();
+        }
         let reply = self
-            .forward_for(
-                id,
-                json!({"type": "clipboard_set", "text": text}),
-                CLIPBOARD_TIMEOUT,
-                None,
-                actor,
-                now,
-            )
+            .forward_for(id, cmd, CLIPBOARD_TIMEOUT, None, actor, now)
             .await?;
         if let Ok(s) = self.get(id).await {
             let rec_view = s
                 .recorder
                 .lock()
                 .ok()
-                .and_then(|mut g| g.as_mut().map(|rec| { rec.record_clipboard("set", text.len()); rec.view() }));
+                .and_then(|mut g| g.as_mut().map(|rec| { rec.record_clipboard("set", byte_len); rec.view() }));
             if let Some(view) = rec_view {
                 s.info.lock().await.recording = Some(view);
             }
         }
         Ok(reply)
+    }
+
+    /// Switch active remote monitor (`0`-based display index).
+    pub async fn switch_display_for(
+        &self,
+        id: &str,
+        display: i32,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if display < 0 {
+            return Err(ApiError::bad_request("display index must be >= 0"));
+        }
+        self.forward_for(
+            id,
+            json!({"type": "switch_display", "display": display}),
+            Duration::from_secs(5),
+            None,
+            actor,
+            now,
+        )
+        .await
+    }
+
+    /// Execute or interact with a native remote terminal (`ConnType::TERMINAL`).
+    pub async fn terminal_for(
+        &self,
+        id: &str,
+        req: TerminalRequest,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if let Err(e) = actor.can_terminal() {
+            self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
+            check_approval_webhook(
+                webhook,
+                actor,
+                "terminal",
+                json!({"session_id": id, "action": req.action}),
+            )
+            .await?;
+        }
+        let cmd = match req.action.as_str() {
+            "exec" => {
+                let command = req
+                    .command
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| ApiError::bad_request("command is required when terminal action is 'exec'"))?;
+                json!({"type": "terminal_exec", "command": command, "timeout_ms": req.timeout_ms.unwrap_or(15_000)})
+            }
+            "open" => json!({"type": "terminal_open", "rows": req.rows.unwrap_or(24), "cols": req.cols.unwrap_or(80)}),
+            "write" => {
+                let data = req
+                    .data
+                    .as_deref()
+                    .ok_or_else(|| ApiError::bad_request("data is required when terminal action is 'write'"))?;
+                json!({"type": "terminal_write", "data": data})
+            }
+            "read" => json!({"type": "terminal_read", "timeout_ms": req.timeout_ms.unwrap_or(1_500)}),
+            "close" => json!({"type": "terminal_close"}),
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unknown terminal action \"{other}\"; allowed: exec, open, write, read, close"
+                )));
+            }
+        };
+        let reply = self.forward_for(id, cmd, TERMINAL_TIMEOUT, None, actor, now).await?;
+        self.telemetry.terminal_ops_total.fetch_add(1, Ordering::Relaxed);
+        Ok(reply)
+    }
+
+    /// Invoke a remote system/power action (`lock_screen`, `ctrl_alt_del`, `restart`, `wol`).
+    pub async fn system_action_for(
+        &self,
+        id: Option<&str>,
+        req: SystemActionRequest,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if let Err(e) = actor.can_system_actions() {
+            self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
+            check_approval_webhook(
+                webhook,
+                actor,
+                "system_action",
+                json!({"session_id": id, "action": req.action}),
+            )
+            .await?;
+        }
+        match req.action.as_str() {
+            "wol" => {
+                let mac = req
+                    .mac
+                    .as_deref()
+                    .ok_or_else(|| ApiError::bad_request("mac is required for action 'wol'"))?;
+                wol::send_wol(mac, req.broadcast.as_deref()).map_err(ApiError::bad_request)?;
+                self.telemetry.system_actions_total.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"type": "ok", "action": "wol", "mac": mac}))
+            }
+            "lock_screen" | "ctrl_alt_del" | "restart" => {
+                let sid = id.ok_or_else(|| {
+                    ApiError::bad_request(format!("session id is required for system action '{}'", req.action))
+                })?;
+                let reply = self
+                    .forward_for(
+                        sid,
+                        json!({"type": "system_action", "action": req.action}),
+                        Duration::from_secs(5),
+                        None,
+                        actor,
+                        now,
+                    )
+                    .await?;
+                self.telemetry.system_actions_total.fetch_add(1, Ordering::Relaxed);
+                Ok(reply)
+            }
+            other => Err(ApiError::bad_request(format!(
+                "unknown system action \"{other}\"; allowed: lock_screen, ctrl_alt_del, restart, wol"
+            ))),
+        }
+    }
+
+    /// Wait until the remote screen changes by at least `min_diff_percent` (default 0.5%)
+    /// or until `timeout_s` elapses, returning the latest screenshot and diff telemetry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wait_for_screen_change_for(
+        &self,
+        id: &str,
+        timeout_s: u64,
+        poll_ms: u64,
+        min_diff_percent: f64,
+        opts: ScreenshotOptions,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        let baseline = self
+            .screenshot_for(id, opts.clone(), Duration::from_secs(10), actor, now)
+            .await?;
+        let base_data = baseline
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::upstream("baseline screenshot missing image data"))?
+            .to_string();
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(timeout_s.min(120));
+        let poll = Duration::from_millis(poll_ms.clamp(50, 5_000));
+        let mut latest = baseline;
+        let mut last_diff = 0.0_f64;
+
+        while Instant::now() < deadline {
+            tokio::time::sleep(poll).await;
+            let shot = self
+                .screenshot_for(id, opts.clone(), Duration::from_secs(10), actor, Instant::now())
+                .await?;
+            if let Some(cur_data) = shot.get("data").and_then(Value::as_str) {
+                let diff = image_util::frame_diff_percent(&base_data, cur_data)?;
+                last_diff = diff;
+                latest = shot;
+                if diff >= min_diff_percent {
+                    return Ok(json!({
+                        "changed": true,
+                        "elapsed_ms": start.elapsed().as_millis() as u64,
+                        "diff_percent": (diff * 100.0).round() / 100.0,
+                        "screenshot": latest,
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "changed": false,
+            "elapsed_ms": start.elapsed().as_millis() as u64,
+            "diff_percent": (last_diff * 100.0).round() / 100.0,
+            "screenshot": latest,
+        }))
     }
 
     /// Execute a file transfer operation (`list`, `download`, `upload`, `mkdir`, `remove`).
@@ -785,7 +1241,19 @@ impl Manager {
         actor: &AgentIdentity,
         now: Instant,
     ) -> Result<Value, ApiError> {
-        actor.can_file_transfer()?;
+        if let Err(e) = actor.can_file_transfer() {
+            self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        if let Some(webhook) = actor.approval_webhook(self.cfg.approval_webhook.as_deref()) {
+            check_approval_webhook(
+                webhook,
+                actor,
+                "file_transfer",
+                json!({"session_id": id, "action": req.action, "remote_path": req.remote_path}),
+            )
+            .await?;
+        }
         let path = req.remote_path.trim();
         if path.contains('\0') {
             return Err(ApiError::bad_request("remote_path contains a NUL byte"));
@@ -846,6 +1314,7 @@ impl Manager {
         let reply = self
             .forward_for(id, cmd, FILE_TRANSFER_TIMEOUT, None, actor, now)
             .await?;
+        self.telemetry.file_transfers_total.fetch_add(1, Ordering::Relaxed);
 
         // Enforce download size limit on the gateway side as well.
         let mut recorded_bytes = upload_bytes;
@@ -910,8 +1379,13 @@ impl Manager {
         }
     }
 
-    /// Start QA recording on a session.
-    pub async fn start_recording_for(&self, id: &str, actor: &AgentIdentity) -> Result<Value, ApiError> {
+    /// Start QA recording on a session (with optional periodic timelapse interval in ms).
+    pub async fn start_recording_for(
+        &self,
+        id: &str,
+        interval_ms: Option<u64>,
+        actor: &AgentIdentity,
+    ) -> Result<Value, ApiError> {
         let s = self.get_for(id, actor).await?;
         let meta = {
             let info = s.info.lock().await;
@@ -937,6 +1411,10 @@ impl Manager {
             v
         };
         s.info.lock().await.recording = Some(view.clone());
+        let interval = interval_ms.unwrap_or(self.cfg.record_interval_ms);
+        if interval > 0 {
+            spawn_timelapse_task(s, Duration::from_millis(interval));
+        }
         Ok(view)
     }
 
@@ -1060,6 +1538,18 @@ impl Manager {
                 None
             }
         };
+        self.state_store.remove_port(session.ws_port.load(Ordering::Relaxed));
+        self.telemetry.sessions_closed.fetch_add(1, Ordering::Relaxed);
+        let (sid, owner) = {
+            let info = session.info.lock().await;
+            (info.id.clone(), info.owner_agent.clone())
+        };
+        self.telemetry.emit(
+            "session_closed",
+            Some(&sid),
+            owner.as_deref(),
+            json!({"reason": reason}),
+        );
         let mut info = session.info.lock().await;
         if let Some(rv) = rec_view {
             info.recording = Some(rv);
@@ -1413,6 +1903,59 @@ fn is_fatal_auth_disconnect(reason: &str) -> bool {
     reason.contains("Wrong Password") || reason.contains("Wrong 2FA")
 }
 
+/// Background QA timelapse task: captures periodic screenshots while the session is connected
+/// and its QA recorder remains active. Exits cleanly when recording stops or the session closes.
+fn spawn_timelapse_task(session: Arc<Session>, interval: Duration) {
+    let interval = interval.max(Duration::from_millis(200));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.tick().await; // skip immediate first tick
+        loop {
+            tick.tick().await;
+            let active = session
+                .recorder
+                .lock()
+                .ok()
+                .is_some_and(|g| g.as_ref().is_some_and(SessionRecorder::is_active));
+            if !active {
+                break;
+            }
+            let state = session.info.lock().await.state;
+            if state == ConnState::Disconnected {
+                break;
+            }
+            if state != ConnState::Connected {
+                continue;
+            }
+            let (tx, rx) = oneshot::channel();
+            if session
+                .tx
+                .send(Cmd::Request {
+                    value: json!({"type": "screenshot", "format": "jpeg"}),
+                    timeout: Duration::from_secs(5),
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if let Ok(Ok(reply)) = rx.await {
+                if reply.get("type").and_then(Value::as_str) == Some("screenshot") {
+                    let rec_view = session
+                        .recorder
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.as_mut().map(|rec| { rec.record_screenshot(&reply); rec.view() }));
+                    if let Some(v) = rec_view {
+                        session.info.lock().await.recording = Some(v);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Owns the client process and the client WebSocket for one session, including optional
 /// automatic reconnection with state verification and on-demand manual reconnect.
 #[allow(clippy::too_many_arguments)]
@@ -1421,11 +1964,13 @@ async fn supervise(
     info: Arc<Mutex<SessionInfo>>,
     recorder: Arc<std::sync::Mutex<Option<SessionRecorder>>>,
     reconnect_spec: Option<ReconnectSpec>,
-    mut ws_port: u16,
+    ws_port_cell: Arc<AtomicU16>,
+    telemetry: Arc<Telemetry>,
     poll_connecting: Duration,
     poll_connected: Duration,
     mut rx: mpsc::Receiver<Cmd>,
 ) {
+    let mut ws_port = ws_port_cell.load(Ordering::Relaxed);
     let mut ws: Option<Ws> = None;
     let mut next_poll = tokio::time::Instant::now();
     let mut ever_connected = info.lock().await.state == ConnState::Connected;
@@ -1454,6 +1999,7 @@ async fn supervise(
                         &mut owned,
                         &mut ws,
                         &mut ws_port,
+                        &ws_port_cell,
                         &info,
                         &recorder,
                         reconnect_spec.as_ref().unwrap(),
@@ -1478,7 +2024,6 @@ async fn supervise(
                 if reconnect_spec.is_none() {
                     break;
                 }
-                // Keep supervisor alive for manual `reconnect` until Terminate/drop.
             }
             cmd = rx.recv() => {
                 match cmd {
@@ -1510,6 +2055,7 @@ async fn supervise(
                             &mut owned,
                             &mut ws,
                             &mut ws_port,
+                            &ws_port_cell,
                             &info,
                             &recorder,
                             spec,
@@ -1531,7 +2077,7 @@ async fn supervise(
                 }
             }
             _ = tokio::time::sleep_until(next_poll), if polling => {
-                poll_status(&mut ws, &info, &recorder, ws_port).await;
+                poll_status(&mut ws, &info, &recorder, &telemetry, ws_port).await;
                 let (new_state, reason_opt, expired, snap) = {
                     let i = info.lock().await;
                     (
@@ -1559,6 +2105,7 @@ async fn supervise(
                             &mut owned,
                             &mut ws,
                             &mut ws_port,
+                            &ws_port_cell,
                             &info,
                             &recorder,
                             reconnect_spec.as_ref().unwrap(),
@@ -1602,6 +2149,7 @@ async fn run_auto_reconnect(
     owned: &mut Owned,
     ws: &mut Option<Ws>,
     ws_port: &mut u16,
+    ws_port_cell: &Arc<AtomicU16>,
     info: &Arc<Mutex<SessionInfo>>,
     recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
     spec: &ReconnectSpec,
@@ -1626,7 +2174,6 @@ async fn run_auto_reconnect(
             }
         }
 
-        // Exponential backoff before attempt (attempt 1 waits `backoff_ms`).
         let shift = (attempt - 1).min(10);
         let delay_ms = spec.backoff_ms.saturating_mul(1u64 << shift).min(spec.max_backoff_ms);
         let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
@@ -1663,6 +2210,7 @@ async fn run_auto_reconnect(
             owned,
             ws,
             ws_port,
+            ws_port_cell,
             info,
             recorder,
             spec,
@@ -1693,6 +2241,7 @@ async fn perform_single_reconnect(
     owned: &mut Owned,
     ws: &mut Option<Ws>,
     ws_port: &mut u16,
+    ws_port_cell: &Arc<AtomicU16>,
     info: &Arc<Mutex<SessionInfo>>,
     recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
     spec: &ReconnectSpec,
@@ -1700,6 +2249,7 @@ async fn perform_single_reconnect(
     poll_connecting: Duration,
     attempt: u32,
 ) -> Result<(), String> {
+    let old_port = *ws_port;
     let session_id = {
         let mut i = info.lock().await;
         i.state = ConnState::Reconnecting;
@@ -1717,14 +2267,28 @@ async fn perform_single_reconnect(
     let new_pid = child.id();
     *owned = Owned::Child(child);
     *ws_port = new_port;
+    ws_port_cell.store(new_port, Ordering::Relaxed);
     info.lock().await.pid = new_pid;
+    spec.state_store.remove_port(old_port);
+    {
+        let i = info.lock().await;
+        spec.state_store.upsert(PersistedSession {
+            ws_port: new_port,
+            target_id: i.target_id.clone(),
+            server: i.server.clone(),
+            device: i.device.clone(),
+            owner_agent: i.owner_agent.clone(),
+            created_ms: i.created_ms,
+            auto_reconnect: i.auto_reconnect,
+            max_reconnect_attempts: i.max_reconnect_attempts,
+        });
+    }
 
     let deadline = tokio::time::Instant::now() + RECONNECT_VERIFY_TIMEOUT;
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err("timed out waiting for reconnected client to become connected".into());
         }
-        // Check if child exited early.
         if let Owned::Child(c) = owned {
             if let Ok(Some(status)) = c.try_wait() {
                 return Err(format!("reconnected client exited early ({status})"));
@@ -1734,7 +2298,6 @@ async fn perform_single_reconnect(
             let state = v.get("state").and_then(Value::as_str).and_then(ConnState::from_client);
             match state {
                 Some(ConnState::Connected) => {
-                    // State verification: verify target_id matches expected peer.
                     let got_target = v.get("target_id").and_then(Value::as_str).unwrap_or_default();
                     if got_target != spec.target_id {
                         return Err(format!(
@@ -1762,6 +2325,13 @@ async fn perform_single_reconnect(
                     i.reconnected_ms = Some(now_ms);
                     i.verified_ms = Some(now_ms);
                     i.state_changed_on_reconnect = Some(changed);
+                    spec.telemetry.reconnects_total.fetch_add(1, Ordering::Relaxed);
+                    spec.telemetry.emit(
+                        "session_reconnected",
+                        Some(&i.id),
+                        i.owner_agent.as_deref(),
+                        json!({"reconnect_count": i.reconnect_count, "state_changed": changed}),
+                    );
                     info!(
                         session = %i.id,
                         pid = ?i.pid,
@@ -1822,13 +2392,14 @@ async fn poll_status(
     ws: &mut Option<Ws>,
     info: &Mutex<SessionInfo>,
     recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    telemetry: &Telemetry,
     ws_port: u16,
 ) {
     match do_request(ws, info, ws_port, &json!({"type": "status"}), STATUS_TIMEOUT).await {
         Ok(v) => {
             let mut i = info.lock().await;
             i.status_error = None;
-            apply_status(&mut i, recorder, v);
+            apply_status(&mut i, recorder, telemetry, v);
         }
         Err(e) => {
             info.lock().await.status_error = Some(e.to_string());
@@ -1839,6 +2410,7 @@ async fn poll_status(
 fn apply_status(
     i: &mut SessionInfo,
     recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    telemetry: &Telemetry,
     v: Value,
 ) {
     let reported = v.get("state").and_then(Value::as_str).and_then(ConnState::from_client);
@@ -1864,6 +2436,12 @@ fn apply_status(
     }
     if was != i.state {
         tracing::info!(session = %i.id, pid = ?i.pid, from = was.as_str(), to = i.state.as_str(), "state");
+        telemetry.emit(
+            "state_change",
+            Some(&i.id),
+            i.owner_agent.as_deref(),
+            json!({"from": was.as_str(), "to": i.state.as_str(), "reason": i.disconnect_reason}),
+        );
         if let Ok(mut guard) = recorder.lock() {
             if let Some(rec) = guard.as_mut() {
                 rec.record_state_change(was.as_str(), i.state.as_str(), i.disconnect_reason.as_deref());

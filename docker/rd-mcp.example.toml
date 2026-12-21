@@ -29,9 +29,27 @@ screenshot_quality = 80
 recordings_dir = "/data/recordings"
 record_all = false
 record_video = false
+# Optional periodic timelapse screenshot capture in ms while recording (0 disables)
+record_interval_ms = 0
+
+# Persist non-secret session metadata across gateway restarts
+sessions_state_file = "/data/sessions.json"
 
 # File transfer safety cap (bytes; default 10 MiB)
 max_file_transfer_bytes = 10485760
+
+# Optional RustDesk Server Pro / rustdesk-api URL for bearer-token auth + address book sync
+# rustdesk_api_url = "https://rustdesk.example.com"
+
+# Optional native TLS (omit when terminating TLS in Caddy/Nginx/Tailscale)
+# tls_cert = "/etc/rd-mcp/cert.pem"
+# tls_key = "/etc/rd-mcp/key.pem"
+
+# Prometheus metrics scraping without bearer auth (default false = bearer token required)
+metrics_public = false
+
+# Optional global approval webhook for sensitive actions (terminal, system_action, file_transfer)
+# approval_webhook = "http://approver.internal:8080/approve"
 
 [server]
 # Self-hosted RustDesk rendezvous server (`host` defaults to port 21116).
@@ -49,8 +67,12 @@ allow_ad_hoc = false
 allow_input = true
 allow_clipboard = true
 allow_file_transfer = true
+allow_terminal = true
+allow_system_actions = false
 allow_kill_all = false
 max_sessions = 3
+max_inputs_per_minute = 120
+blocked_hotkeys = ["ctrl+alt+delete", "alt+f4"]
 
 [[agents]]
 name = "observer"
@@ -60,5 +82,7 @@ allow_ad_hoc = false
 allow_input = false
 allow_clipboard = false
 allow_file_transfer = false
+allow_terminal = false
+allow_system_actions = false
 allow_kill_all = false
 max_sessions = 2

@@ -35,6 +35,8 @@ fn main() {
         opts.target_version = cfg.self_update_version.clone();
         opts.check_only = cfg.self_update_check;
         opts.force = cfg.self_update_force;
+        opts.from_archive = cfg.self_update_from.clone();
+        opts.install_to = cfg.install_to.clone();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

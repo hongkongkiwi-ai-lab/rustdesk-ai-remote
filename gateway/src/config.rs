@@ -111,6 +111,14 @@ pub struct Config {
     #[arg(long)]
     pub update_url: Option<String>,
 
+    /// Install directly from a local `.tar.gz` archive instead of downloading (with `--self-update`).
+    #[arg(long, value_name = "TARBALL")]
+    pub self_update_from: Option<PathBuf>,
+
+    /// Override the destination installation directory for `--self-update`.
+    #[arg(long, value_name = "DIR")]
+    pub install_to: Option<PathBuf>,
+
     /// Serve the tools over MCP on stdio instead of HTTP. No token is needed; `--listen` is unused.
     #[arg(long)]
     pub mcp: bool,

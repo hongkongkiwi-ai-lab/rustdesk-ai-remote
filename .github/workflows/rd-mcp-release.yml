@@ -27,6 +27,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: gateway
+      - name: Verify release tag matches gateway/Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          CARGO_VER=$(awk -F '"' '/^version[[:space:]]*=/{print $2; exit}' gateway/Cargo.toml)
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "$CARGO_VER" != "$TAG_VER" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match gateway/Cargo.toml version ${CARGO_VER}"
+            exit 1
+          fi
+
       - name: Run gateway test suite
         working-directory: gateway
         env:
@@ -89,6 +99,14 @@ jobs:
         run: |
           cd gateway
           ./scripts/build-release.sh --client ../target/release/headless-client --out ../dist
+      - name: Smoke-test Linux tarball and install.sh
+        run: |
+          tarball=$(ls dist/rd-mcp-*-linux-*.tar.gz | head -n 1)
+          tmp=$(mktemp -d)
+          tar -xzf "$tarball" -C "$tmp"
+          "$tmp/install.sh" --prefix "$tmp/installed"
+          "$tmp/installed/rd-mcp" --version
+          rm -rf "$tmp"
       - name: Stage prebuilt binaries for OCI image
         run: |
           mkdir -p dist/bin-${{ matrix.arch }}
@@ -126,11 +144,20 @@ jobs:
           stage=$(mktemp -d)
           cp "target/${{ matrix.target }}/release/rd-mcp" "$stage/rd-mcp"
           cp "target/${{ matrix.target }}/release/rd-mcp-devices" "$stage/rd-mcp-devices"
+          cp scripts/install.sh "$stage/install.sh"
           cp README.md "$stage/README.md"
           cp ../LICENSE "$stage/LICENSE"
-          chmod 755 "$stage/rd-mcp" "$stage/rd-mcp-devices"
+          chmod 755 "$stage/rd-mcp" "$stage/rd-mcp-devices" "$stage/install.sh"
+          (cd "$stage" && shasum -a 256 rd-mcp rd-mcp-devices README.md LICENSE > SHA256SUMS)
           mkdir -p ../dist
-          tar -C "$stage" -czf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" rd-mcp rd-mcp-devices README.md LICENSE
+          tar -C "$stage" -czf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" rd-mcp rd-mcp-devices install.sh README.md LICENSE SHA256SUMS
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            smoke=$(mktemp -d)
+            tar -xzf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" -C "$smoke"
+            "$smoke/install.sh" --prefix "$smoke/installed"
+            "$smoke/installed/rd-mcp" --version
+            rm -rf "$smoke"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: binaries-macos-${{ matrix.target }}

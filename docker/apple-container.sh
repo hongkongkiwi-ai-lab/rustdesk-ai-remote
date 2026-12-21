@@ -97,7 +97,6 @@ case "$cmd" in
         done
 
         mkdir -p "$DATA_DIR/devices" "$DATA_DIR/recordings"
-        chmod 700 "$DATA_DIR/devices"
 
         args=(
             run -d --init
@@ -115,7 +114,7 @@ case "$cmd" in
         # Forward any RDAI_AGENT_* or *_BOT_TOKEN environment variables if present
         while IFS='=' read -r k _; do
             case "$k" in
-                RDAI_AGENT_*|*_BOT_TOKEN) args+=(-e "$k") ;;
+                RDAI_AGENT_*|*_BOT_TOKEN) args+=(-e "$k=${!k}") ;;
             esac
         done < <(env)
 

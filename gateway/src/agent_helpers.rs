@@ -252,16 +252,52 @@ pub fn contains_sensitive_data(s: &str) -> bool {
     (13..=19).contains(&digits.len()) && luhn_valid(&digits)
 }
 
-/// Redact likely secrets/PII tokens from untrusted OCR/screen text before sending to an LLM.
+/// Redact likely secrets/PII tokens (including space/dash-separated payment card numbers)
+/// from untrusted OCR/screen text before sending to an LLM.
 pub fn redact_sensitive_text(s: &str) -> String {
     if !contains_sensitive_data(s) {
         return s.to_string();
     }
     let folded = fold_compatibility_ascii(s);
-    folded
+    // First pass: redact any 13..=19 digit Luhn-valid runs spanning spaces/dashes.
+    let chars: Vec<char> = folded.chars().collect();
+    let mut masked = String::with_capacity(folded.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let mut j = i;
+            let mut digits = Vec::new();
+            let mut last_digit_end = i;
+            while j < chars.len() {
+                if chars[j].is_ascii_digit() {
+                    digits.push((chars[j] as u8) - b'0');
+                    j += 1;
+                    last_digit_end = j;
+                } else if chars[j] == ' ' || chars[j] == '-' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if (13..=19).contains(&digits.len()) && luhn_valid(&digits) {
+                masked.push_str("[REDACTED]");
+                i = last_digit_end;
+                continue;
+            }
+            for ch in &chars[i..last_digit_end] {
+                masked.push(*ch);
+            }
+            i = last_digit_end;
+        } else {
+            masked.push(chars[i]);
+            i += 1;
+        }
+    }
+    // Second pass: redact token-level API keys and SSNs.
+    masked
         .split_whitespace()
         .map(|tok| {
-            if contains_sensitive_data(tok) {
+            if tok != "[REDACTED]" && contains_sensitive_data(tok) {
                 "[REDACTED]"
             } else {
                 tok
@@ -295,7 +331,7 @@ fn luhn_valid(digits: &[u8]) -> bool {
         sum += v;
         double = !double;
     }
-    sum > 0 && sum % 10 == 0
+    sum > 0 && sum.is_multiple_of(10)
 }
 
 /// Interpolate intermediate points between consecutive waypoints for smooth pointer dragging.
@@ -629,6 +665,9 @@ mod tests {
         let red = redact_sensitive_text("key sk-1234567890abcdefghij12345 ok");
         assert!(red.contains("[REDACTED]"));
         assert!(!red.contains("sk-1234567890"));
+        // Space-separated Luhn-valid payment card must be redacted across whitespace.
+        let red_card = redact_sensitive_text("card 4111 1111 1111 1111 end");
+        assert_eq!(red_card, "card [REDACTED] end");
     }
 
     #[test]

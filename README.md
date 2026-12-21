@@ -143,16 +143,21 @@ Produces:
 
 ---
 
-## MCP Tools Reference (16 Tools)
+## MCP Tools Reference (21 Tools)
 
 | Tool | Purpose | Key Arguments |
 |---|---|---|
 | `connect` | Start a session (named device, RustDesk ID, or direct `ip[:port]`) | `device` \| `target_id`, `password?`, `os_username?`, `os_password?`, `totp?`, `server?`, `key?`, `wait_s?`, `auto_reconnect?`, `max_reconnect_attempts?`, `record?`, `record_interval_ms?` |
 | `list_sessions` | List sessions visible to caller with lease, reconnect & recording status | — |
-| `session_status` | Detailed view for one session (does not renew idle lease) | `id` |
-| `screenshot` | Capture screen with optional resizing, cropping, grayscale & compression | `id`, `max_width?`, `max_height?`, `format?` (`jpeg`\|`png`\|`webp`), `quality?` (`1..=100`), `crop?`, `grayscale?` |
-| `input` | Forward mouse, keyboard, hotkey, drag, scroll, Android `nav`, `release_all` | `id`, `command`, `screenshot_after_ms?`, `screenshot_max_width?`, `screenshot_format?` |
-| `wait_for_screen_change` | Poll until screen visually changes past `min_diff_percent` and return image | `id`, `timeout_s?`, `poll_ms?`, `min_diff_percent?`, `max_width?`, `format?`, `quality?` |
+| `session_status` | Detailed view for one session including recent compact action history (does not renew idle lease) | `id` |
+| `session_history` | Search & paginate content-free action history for a session | `id`, `query?`, `before?`, `limit?` |
+| `screenshot` | Capture screen with optional resizing, cropping, grayscale, ETag skip, grid & OCR Set-of-Marks overlay | `id`, `max_width?`, `max_height?`, `format?` (`jpeg`\|`png`\|`webp`), `quality?` (`1..=100`), `crop?`, `grayscale?`, `if_changed_since?`, `grid?`, `grid_cols?`, `grid_rows?`, `ocr_marks?` |
+| `find_text` | Run OCR + fuzzy label ranker on the current screen (optional crop) | `id`, `query`, `crop?`, `limit?` |
+| `click_text` | Locate visible text via OCR (with optional decision-model disambiguation) and click it | `id`, `query`, `button?`, `crop?`, `wait_settle_ms?`, `return_screenshot?`, `if_frame_gen?` |
+| `click_mark` | Click a numbered OCR mark (`ocr_marks=true`) or grid cell (`grid=true`, e.g. `B4`) | `id`, `mark?` \| `cell?`, `button?`, `allow_stale?`, `wait_settle_ms?`, `return_screenshot?`, `if_frame_gen?` |
+| `input` | Forward single or batched mouse/keyboard/hotkey/drag/`drag_path`/`tripleclick`/`middleclick`/scroll/`nav`/`release_all` | `id`, `command?` \| `commands?`, `coord_space?` (`native`\|`screenshot`\|`normalized`\|`thousandths`), `delay_ms?`, `wait_settle_ms?`, `settle_preset?`, `settle_between_batch?`, `return_screenshot?`, `paste_threshold?`, `shift_enter_newlines?`, `if_frame_gen?`, `block_on_loop_stop?` |
+| `wait_for_screen_change` | Poll until screen visually changes or settles (`mode="change"`\|`"settle"`) and return image | `id`, `mode?`, `timeout_s?`, `poll_ms?`, `min_diff_percent?`, `max_cell_threshold?`, `max_width?`, `format?`, `quality?` |
+| `wait_for_condition` | Poll OCR text until the configured `[decision_model]` judges a natural-language condition true | `id`, `condition`, `timeout_s?`, `poll_ms?`, `crop?`, `return_screenshot?` |
 | `switch_display` | Switch active monitor on multi-monitor peers | `id`, `display` (0-based) |
 | `clipboard` | Read or write remote text and PNG (`image_base64`) clipboard | `id`, `action` (`get`\|`set`), `text?`, `image_base64?` |
 | `file_transfer` | Manage remote files (`ConnType::FILE_TRANSFER`, size-capped) | `id`, `action` (`list`\|`download`\|`upload`\|`mkdir`\|`remove`), `remote_path`, `content_base64?`, `include_hidden?` |
@@ -180,9 +185,15 @@ All endpoints except `/healthz` (and `/metrics` when `--metrics-public` is set) 
 | `POST` | `/sessions` | Create session |
 | `GET` | `/sessions` | List caller's sessions |
 | `GET` / `DELETE` | `/sessions/{id}` | Inspect or close session |
-| `POST` | `/sessions/{id}/screenshot` | Capture/crop/resize/compress screenshot |
-| `POST` | `/sessions/{id}/input` | Send input command |
-| `POST` | `/sessions/{id}/wait_screen_change` | Wait for visual change and return screenshot |
+| `GET` | `/sessions/{id}/history` | Search & paginate content-free action history (`query`, `before`, `limit`) |
+| `POST` | `/sessions/{id}/screenshot` | Capture/crop/resize/compress screenshot (`if_changed_since`, `grid`, `ocr_marks`) |
+| `POST` | `/sessions/{id}/find_text` | OCR + fuzzy text search on current screen |
+| `POST` | `/sessions/{id}/click_text` | OCR-grounded text click (with optional decision-model disambiguation) |
+| `POST` | `/sessions/{id}/click_mark` | Click numbered OCR mark or grid cell |
+| `POST` | `/sessions/{id}/input` | Send single or batched input command (`coord_space`, `wait_settle_ms`, `if_frame_gen`) |
+| `POST` | `/sessions/{id}/input/batch` | Alias for batched input commands |
+| `POST` | `/sessions/{id}/wait_screen_change` | Wait for visual change or settle (`mode: "change" \| "settle"`) |
+| `POST` | `/sessions/{id}/wait_condition` | Poll OCR until `[decision_model]` judges natural-language condition true |
 | `POST` | `/sessions/{id}/display` | Switch active display (`{"display": 1}`) |
 | `GET` / `POST` | `/sessions/{id}/clipboard` | Get or set text/PNG clipboard |
 | `POST` | `/sessions/{id}/files` | File transfer (`list`, `download`, `upload`, `mkdir`, `remove`) |
@@ -294,7 +305,7 @@ Headless client protocol details: [`docs/RUST_HEADLESS_CLIENT.md`](docs/RUST_HEA
 | Workflow | Trigger | What it does |
 |---|---|---|
 | [`.github/workflows/rd-mcp-release.yml`](.github/workflows/rd-mcp-release.yml) | Push/PR to `main`, tags `v*`, manual dispatch | Runs gateway tests on Linux & macOS; on `v*` tags builds Linux (`amd64`, `arm64`) + macOS (`arm64`, `x86_64`) tarballs, publishes `SHA256SUMS` + GitHub Release, pushes multi-arch GHCR OCI image (`ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote`), and notifies the Homebrew tap |
-| [`.github/workflows/sync-upstream.yml`](.github/workflows/sync-upstream.yml) | Manual dispatch or weekly Monday cron | Checks [`spele1100/rustdesk-ai-remote`](https://github.com/spele1100/rustdesk-ai-remote) for new commits and opens a PR (`sync/upstream`) if upstream is ahead |
+| [`.github/workflows/sync-upstream.yml`](.github/workflows/sync-upstream.yml) | Manual dispatch or weekly Monday cron | Checks [`spele1100/rustdesk-ai-remote`](https://github.com/spele1100/rustdesk-ai-remote) for new commits and merges into `main` (or opens a `sync/upstream-*` PR on conflicts or when `open_pr_only: true`) |
 
 ### Cutting a release
 

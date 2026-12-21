@@ -476,9 +476,10 @@ impl Gateway {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("cannot create parent dir for {}: {e}", path.display()))?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
         if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -592,6 +593,12 @@ async fn authenticate_unix_peer(
             .await
             .map_err(|e| format!("AUTH reply error: {e}"))?;
         return Ok((tokio::io::join(reader, write_half), identity));
+    }
+
+    if manager.policy().has_any_http_token() {
+        let _ = write_half.write_all(b"ERR AUTH required\n").await;
+        let _ = write_half.shutdown().await;
+        return Err("Unix socket AUTH <token> required when gateway tokens are configured".into());
     }
 
     Ok((tokio::io::join(reader, write_half), default_actor))
@@ -845,7 +852,8 @@ impl Gateway {
         let mut view = self.manager.create_for(body, actor, Instant::now()).await?;
         let id = view["id"].as_str().unwrap_or_default().to_string();
         if let Some(s) = a.wait_s {
-            let deadline = Instant::now() + Duration::from_secs(s);
+            let capped = s.min(120);
+            let deadline = Instant::now() + Duration::from_secs(capped);
             while matches!(view["state"].as_str(), Some("connecting" | "awaiting_accept")) {
                 if Instant::now() >= deadline {
                     break;
@@ -1283,7 +1291,7 @@ fn public(v: &mut Value) {
 #[tool_handler(
     router = self.tool_router,
     name = "rd-mcp",
-    instructions = "Each `connect` call starts one remote-desktop session (use `list_devices` to discover permitted named devices). Poll with `session_status` (or pass `wait_s`) until `state` is `connected`, then use `screenshot`, `input` (supports `screenshot_after_ms`), `wait_for_screen_change`, `switch_display`, `clipboard`, `file_transfer`, `terminal`, `system_action`, `recording`, and `reconnect`. Close with `close_session`."
+    instructions = "Each `connect` call starts one remote-desktop session (use `list_devices` to discover permitted named devices). Poll with `session_status` (or pass `wait_s`) until `state` is `connected`, then use `screenshot` (supports `grid`, `ocr_marks`, `if_changed_since`), `find_text`, `click_text`, `click_mark`, `input` (supports batch `commands`, `coord_space`, `wait_settle_ms`, `if_frame_gen`, `return_screenshot`), `wait_for_screen_change`, `wait_for_condition`, `session_history`, `switch_display`, `clipboard`, `file_transfer`, `terminal`, `system_action`, `recording`, and `reconnect`. Close with `close_session`."
 )]
 impl ServerHandler for Gateway {}
 

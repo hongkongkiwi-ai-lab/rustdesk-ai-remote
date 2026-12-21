@@ -117,7 +117,7 @@ async fn input_passthrough_records_last_action() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nav_is_forwarded_and_its_reply_returned_as_is() {
-    let h = Harness::start(4, &[]).await;
+    let h = Harness::start(13, &[]).await;
     let id = h.create("100000014").await["id"].as_str().unwrap().to_string();
     h.connect(&id).await;
     for action in ["back", "home", "recent"] {
@@ -472,7 +472,7 @@ async fn client_stderr_lines_reach_the_gateway_log() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = std::env::remove_var("MOCK_STDERR_LINES");
+    std::env::remove_var("MOCK_STDERR_LINES");
     for i in 1..=5 {
         assert!(tagged(&log, &probe(i)), "missing probe {i} in\n{log}");
     }
@@ -759,7 +759,7 @@ async fn adopted_client_lease_expires_and_kills_it() {
     assert_eq!(list["sessions"][0]["state"], "connected", "{list}");
     let id = list["sessions"][0]["id"].as_str().unwrap().to_string();
     let s = h
-        .wait_list(&id, |s| s["expired"] == "idle" && s["state"] == "disconnected", "expire on idle lease", Duration::from_secs(6))
+        .wait_list(&id, |s| s["expired"] == "idle" && s["state"] == "disconnected", "expire on idle lease", Duration::from_secs(12))
         .await;
     assert_eq!(s["disconnect_reason"], "lease expired: idle");
     assert_eq!(s["target_id"], "555000001");

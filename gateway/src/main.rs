@@ -33,7 +33,8 @@ fn main() {
             std::process::exit(2);
         });
         let client = cfg.mcp_config_client.as_deref().unwrap_or("generic");
-        let http_target = cfg.mcp_http.then_some((cfg.listen, cfg.mcp_path.as_str()));
+        let tls = cfg.tls_cert.is_some() && cfg.tls_key.is_some();
+        let http_target = cfg.mcp_http.then_some((cfg.listen, cfg.mcp_path.as_str(), tls));
         match cli::mcp_config_for_client(client, &exe, cfg.config.as_deref(), http_target) {
             Ok(out) => print!("{out}"),
             Err(e) => {

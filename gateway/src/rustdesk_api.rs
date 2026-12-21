@@ -116,13 +116,29 @@ impl RustDeskApiClient {
         };
 
         if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(
-                key,
-                CacheEntry {
-                    user: user.clone(),
-                    expires_at: Instant::now() + CACHE_TTL,
-                },
-            );
+            const MAX_AUTH_CACHE: usize = 4096;
+            if cache.len() >= MAX_AUTH_CACHE {
+                let now = Instant::now();
+                cache.retain(|_, v| v.expires_at > now);
+                if cache.len() >= MAX_AUTH_CACHE {
+                    // Drop negative entries first; if still full, skip caching negative results.
+                    cache.retain(|_, v| v.user.is_some());
+                    if cache.len() >= MAX_AUTH_CACHE && user.is_some() {
+                        if let Some(evict_key) = cache.keys().next().copied() {
+                            cache.remove(&evict_key);
+                        }
+                    }
+                }
+            }
+            if cache.len() < MAX_AUTH_CACHE {
+                cache.insert(
+                    key,
+                    CacheEntry {
+                        user: user.clone(),
+                        expires_at: Instant::now() + CACHE_TTL,
+                    },
+                );
+            }
         }
         user
     }

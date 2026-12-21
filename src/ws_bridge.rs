@@ -757,6 +757,16 @@ impl WsBridge {
         }
     }
 
+    /// Invalidate cached decoded frame bytes (e.g. after switching displays).
+    pub fn invalidate_decoded_frame(&self) {
+        let mut frame = self.frame.lock().unwrap();
+        frame.generation = frame.generation.wrapping_add(1);
+        frame.decoded = false;
+        frame.decoded_frame_at = None;
+        frame.png_bytes = None;
+        frame.encoded_cache = None;
+    }
+
     /// Milliseconds since the newest frame contained in the decoded image, or
     /// None if no frame was ever decoded.
     pub fn last_frame_age_ms(&self) -> Option<u64> {
@@ -842,7 +852,16 @@ impl WsBridge {
             static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let req_id = REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = format!("/tmp/headless-{}-req-{}.{}", std::process::id(), req_id, format);
-            let mut args: Vec<String> = vec!["-y".into(), "-i".into(), src];
+            let req_in = if let Some(ref png) = cached_png {
+                let p = format!("/tmp/headless-{}-in-{}.png", std::process::id(), req_id);
+                std::fs::write(&p, png)
+                    .map_err(|e| format!("Writing temp input frame failed: {}", e))?;
+                Some(p)
+            } else {
+                None
+            };
+            let input_path = req_in.clone().unwrap_or(src);
+            let mut args: Vec<String> = vec!["-y".into(), "-i".into(), input_path];
             if (out_w, out_h) != (w, h) {
                 args.push("-vf".into());
                 args.push(format!("scale={}:{}", out_w, out_h));
@@ -873,6 +892,9 @@ impl WsBridge {
                 Err(e) => Err(format!("Frame encode failed to start: {}", e)),
             };
             let _ = std::fs::remove_file(&tmp);
+            if let Some(p) = req_in {
+                let _ = std::fs::remove_file(&p);
+            }
             let encoded = result?;
             let mut frame = self.frame.lock().unwrap();
             if frame.decoded_generation == decoded_gen {
@@ -899,14 +921,16 @@ impl WsBridge {
     pub fn parse_modifier(name: &str) -> Option<base::message_proto::ControlKey> {
         use base::message_proto::ControlKey;
         match name.to_lowercase().as_str() {
-            "ctrl" | "control" => Some(ControlKey::Control),
-            "alt" | "menu" => Some(ControlKey::Alt),
-            "shift" => Some(ControlKey::Shift),
-            "meta" | "super" | "cmd" | "command" => Some(ControlKey::Meta),
+            "ctrl" | "control" | "lctrl" | "lcontrol" => Some(ControlKey::Control),
+            "alt" | "menu" | "lalt" | "option" | "opt" => Some(ControlKey::Alt),
+            "shift" | "lshift" => Some(ControlKey::Shift),
+            "meta" | "super" | "cmd" | "command" | "win" | "lwin" | "lmeta" | "lcommand" => {
+                Some(ControlKey::Meta)
+            }
             "rctrl" | "rcontrol" => Some(ControlKey::RControl),
-            "ralt" => Some(ControlKey::RAlt),
+            "ralt" | "roption" => Some(ControlKey::RAlt),
             "rshift" => Some(ControlKey::RShift),
-            "rwin" => Some(ControlKey::RWin),
+            "rwin" | "rcommand" | "rmeta" => Some(ControlKey::RWin),
             _ => None,
         }
     }
@@ -968,7 +992,7 @@ impl WsBridge {
             "rctrl" => Some(ControlKey::RControl),
             "rshift" => Some(ControlKey::RShift),
             "lockscreen" => Some(ControlKey::LockScreen),
-            _ => None,
+            other => Self::parse_modifier(other),
         }
     }
 }
@@ -1231,7 +1255,7 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                         }
                                     }
                                     _ => {
-                                        if !bridge.send_command(cmd) {
+                                        if !bridge.is_connected() || !bridge.send_command(cmd) {
                                             let err = serde_json::json!({"type": "error", "message": "No active session"});
                                             if ws_tx.send(Message::Text(err.to_string())).await.is_err() {
                                                 return;

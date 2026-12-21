@@ -213,7 +213,7 @@ min_confidence = 0.55
             "--client-command",
             &client_cmd,
             "--ws-port-range",
-            "29120-29129",
+            "29140-29149",
             "--poll-connecting-ms",
             "100",
             "--poll-connected-ms",

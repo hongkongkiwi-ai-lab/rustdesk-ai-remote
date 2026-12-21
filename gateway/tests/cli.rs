@@ -102,7 +102,7 @@ fn doctor_without_and_with_the_client_binary() {
     assert!(!ok, "no client next to the binary: non-zero");
     assert!(stderr.is_empty(), "doctor prints to stdout: {stderr}");
     assert!(stdout.contains(&format!("rd-mcp {}", env!("CARGO_PKG_VERSION"))), "{stdout}");
-    assert!(stdout.contains(&dir.join("headless-client").to_str().unwrap()) && stdout.contains("MISSING") && stdout.ends_with("result: FAILED\n"), "{stdout}");
+    assert!(stdout.contains(dir.join("headless-client").to_str().unwrap()) && stdout.contains("MISSING") && stdout.ends_with("result: FAILED\n"), "{stdout}");
 
     std::fs::copy(common::MOCK, dir.join("headless-client")).unwrap();
     let (ok, stdout, _) = run(&dir, &["--doctor"]);

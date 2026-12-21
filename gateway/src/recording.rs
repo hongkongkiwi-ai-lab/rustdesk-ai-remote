@@ -48,9 +48,7 @@ impl SessionRecorder {
     /// Start a new recording under `base_dir`.
     pub fn start(base_dir: &Path, meta: RecordingMeta, export_video: bool) -> Result<Self, String> {
         let started_ms = timeutil::now_ms();
-        let stamp = timeutil::rfc3339_ms(started_ms)
-            .replace([':', '.'], "-")
-            .replace('Z', "Z");
+        let stamp = timeutil::rfc3339_ms(started_ms).replace([':', '.'], "-");
         let dir = base_dir.join(format!("{}-{stamp}", meta.session_id));
         let frames_dir = dir.join("frames");
         fs::create_dir_all(&frames_dir)
@@ -225,7 +223,9 @@ impl SessionRecorder {
         if let Ok(mut f) = open_private_append(&path) {
             let _ = writeln!(f, "{details}");
         }
-        self.events_log.push(details);
+        if self.events_log.len() < 2000 {
+            self.events_log.push(details);
+        }
     }
 
     fn write_manifest(&self) {
@@ -326,7 +326,7 @@ impl SessionRecorder {
         if let Some(last) = frames.last().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
             list.push_str(&format!("file 'frames/{last}'\n"));
         }
-        fs::write(&concat_path, list).ok()?;
+        write_private_file(&concat_path, list.as_bytes()).ok()?;
         let out_mp4 = self.dir.join("session.mp4");
         let status = std::process::Command::new("ffmpeg")
             .args([

@@ -204,6 +204,31 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Validate a release tag / target version string (no path traversal or URL injection).
+pub fn validate_target_version(tag: &str) -> Result<(), String> {
+    if tag.is_empty() || tag.len() > 64 {
+        return Err("target version must be 1..=64 characters".into());
+    }
+    if tag.contains("..") || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')) {
+        return Err(format!("invalid target version '{tag}'"));
+    }
+    Ok(())
+}
+
+/// Validate that a release asset filename is a single safe path component.
+fn validate_asset_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("unsafe release asset filename '{name}'"));
+    }
+    Ok(())
+}
+
 /// Build the release metadata URL from options.
 pub fn release_metadata_url(opts: &SelfUpdateOptions) -> String {
     if let Some(base) = opts.base_url.as_deref() {
@@ -262,6 +287,17 @@ pub async fn run(opts: SelfUpdateOptions, out: &mut dyn std::io::Write) -> Resul
         return Ok(());
     }
 
+    if let Some(tag) = opts.target_version.as_deref() {
+        validate_target_version(tag)?;
+    }
+    if let Some(base) = opts.base_url.as_deref() {
+        let parsed = reqwest::Url::parse(base)
+            .map_err(|e| format!("invalid --update-url: {e}"))?;
+        let is_local = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1"));
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_local) {
+            return Err("refusing non-HTTPS --update-url (http:// is only allowed for loopback)".into());
+        }
+    }
     if opts.base_url.is_none() {
         validate_repo(&opts.repo)?;
     }
@@ -343,6 +379,7 @@ pub async fn run(opts: SelfUpdateOptions, out: &mut dyn std::io::Write) -> Resul
         .ok_or_else(|| format!("no release asset found for target {target} (expected {expected_asset})"))?;
 
     let asset_name = asset["name"].as_str().unwrap_or(&expected_asset).to_string();
+    validate_asset_name(&asset_name)?;
     let download_url = asset["browser_download_url"]
         .as_str()
         .ok_or_else(|| "release asset missing browser_download_url".to_string())?;
@@ -553,12 +590,12 @@ fn extract_and_install(
 
 fn find_extracted_bin(stage: &Path, name: &str) -> Option<PathBuf> {
     let direct = stage.join(name);
-    if direct.is_file() {
+    if fs::symlink_metadata(&direct).is_ok_and(|m| m.file_type().is_file()) {
         return Some(direct);
     }
     for entry in fs::read_dir(stage).ok()?.flatten() {
         let candidate = entry.path().join(name);
-        if candidate.is_file() {
+        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
             return Some(candidate);
         }
     }

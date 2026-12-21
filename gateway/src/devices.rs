@@ -141,6 +141,11 @@ impl Store {
         }
         let conn = Connection::open(db_path)
             .map_err(|e| DeviceError::Store(format!("cannot open the device store {}: {e}", db_path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(CREATE_TABLE)
             .map_err(|e| DeviceError::Store(format!("cannot initialise the device store {}: {e}", db_path.display())))?;
         let rows: i64 = conn
@@ -258,7 +263,7 @@ impl Store {
             .conn
             .execute(
                 "UPDATE devices SET target_id = ?2, server = ?3, key = ?4, password_enc = COALESCE(?5, password_enc), updated_at = ?6 WHERE name = ?1",
-                params![name, merged.target_id, server, merged.key, enc.as_ref().map(|z| &**z), now],
+                params![name, merged.target_id, server, merged.key, enc.as_deref(), now],
             )
             .map_err(sql)?;
         if n == 0 {

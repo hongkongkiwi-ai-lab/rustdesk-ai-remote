@@ -129,7 +129,7 @@ fn main() {
                 Ok(0) | Err(_) => break,
                 Ok(k) => {
                     if let (Some(e), Some(eq)) = (expected.as_ref(), equal.as_mut()) {
-                        *eq &= n + k <= e.len() && &e[n..n + k] == &buf[..k];
+                        *eq &= n + k <= e.len() && e[n..n + k] == buf[..k];
                     }
                     n += k;
                 }

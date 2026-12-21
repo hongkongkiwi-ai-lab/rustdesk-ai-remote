@@ -140,7 +140,7 @@ fn headless_main(id: &str, password: &str, key: String, token: String, ws_port: 
                     tokio::select! {
                         cmd = command_rx.recv() => {
                             match cmd {
-                                Some(ws_bridge::WsCommand::MouseMove { x, y }) => {
+                                Some(ws_bridge::WsCommand::MouseMove { x, y, .. }) => {
                                     client::send_mouse(
                                         crate::common::input::MOUSE_TYPE_MOVE,
                                         x, y, false, false, false, false, &handler);

@@ -240,6 +240,7 @@ struct SessionFastState {
     last_marks: Vec<OcrMark>,
     last_marks_frame_gen: u64,
     last_grid_dims: Option<(u32, u32)>,
+    last_grid_crop: Option<image_util::CropRect>,
     consecutive_wait_ms: u64,
     held_modifiers: Vec<String>,
     action_seq: u64,
@@ -256,6 +257,7 @@ impl SessionFastState {
         self.shot_cache = None;
         self.last_marks.clear();
         self.last_marks_frame_gen = 0;
+        self.last_grid_crop = None;
         self.held_modifiers.clear();
     }
 
@@ -263,6 +265,7 @@ impl SessionFastState {
         self.shot_cache = None;
         self.last_shot_sig = None;
         self.last_marks.clear();
+        self.last_grid_crop = None;
         self.held_modifiers.clear();
         self.full_history.clear();
     }
@@ -513,34 +516,49 @@ impl Manager {
                     "device cannot be combined with password or target_id: both come from the device store (server and key may be given to override)",
                 ));
             }
-            if let Err(e) = actor.can_access_device(name) {
-                self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
-            }
-            let local_res = open_store(&self.cfg).and_then(|store| {
-                let d = store.get(name)?;
-                let pw = store.password(&d)?;
-                Ok((d, pw.as_str().to_string()))
-            });
-            match local_res {
-                Ok((d, pw)) => {
-                    password = Some(pw);
-                    device = Some(d);
-                }
-                Err(DeviceError::NotFound) => {
-                    // Fall back to RustDesk Server Pro / rustdesk-api address book if caller is a RustDeskUser.
-                    if let (Some(api), Some(tok)) = (self.rustdesk_api.as_ref(), actor.rustdesk_access_token()) {
-                        let peers = api.list_address_book(tok).await.map_err(ApiError::upstream)?;
-                        if let Some(peer) = peers.into_iter().find(|p| p.name == name || p.target_id == name) {
-                            api_target_id = Some(peer.target_id);
-                        } else {
-                            return Err(device_error(DeviceError::NotFound));
-                        }
+            // Non-admin RustDesk users cannot access local gateway devices; resolve directly
+            // against their own RustDesk Pro / rustdesk-api address book instead.
+            if matches!(actor, AgentIdentity::RustDeskUser { is_admin: false, .. }) {
+                if let (Some(api), Some(tok)) = (self.rustdesk_api.as_ref(), actor.rustdesk_access_token()) {
+                    let peers = api.list_address_book(tok).await.map_err(ApiError::upstream)?;
+                    if let Some(peer) = peers.into_iter().find(|p| p.name == name || p.target_id == name) {
+                        api_target_id = Some(peer.target_id);
                     } else {
                         return Err(device_error(DeviceError::NotFound));
                     }
+                } else {
+                    return Err(device_error(DeviceError::NotFound));
                 }
-                Err(e) => return Err(device_error(e)),
+            } else {
+                if let Err(e) = actor.can_access_device(name) {
+                    self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+                let local_res = open_store(&self.cfg).and_then(|store| {
+                    let d = store.get(name)?;
+                    let pw = store.password(&d)?;
+                    Ok((d, pw.as_str().to_string()))
+                });
+                match local_res {
+                    Ok((d, pw)) => {
+                        password = Some(pw);
+                        device = Some(d);
+                    }
+                    Err(DeviceError::NotFound) => {
+                        // Fall back to RustDesk Server Pro / rustdesk-api address book if caller is a RustDeskUser.
+                        if let (Some(api), Some(tok)) = (self.rustdesk_api.as_ref(), actor.rustdesk_access_token()) {
+                            let peers = api.list_address_book(tok).await.map_err(ApiError::upstream)?;
+                            if let Some(peer) = peers.into_iter().find(|p| p.name == name || p.target_id == name) {
+                                api_target_id = Some(peer.target_id);
+                            } else {
+                                return Err(device_error(DeviceError::NotFound));
+                            }
+                        } else {
+                            return Err(device_error(DeviceError::NotFound));
+                        }
+                    }
+                    Err(e) => return Err(device_error(e)),
+                }
             }
         } else if let Err(e) = actor.can_ad_hoc() {
             self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
@@ -1066,31 +1084,6 @@ impl Manager {
                 self.telemetry.policy_denials_total.fetch_add(1, Ordering::Relaxed);
                 return Err(e);
             }
-            // Track held modifier keys across separate keydown/keyup/release_all events.
-            if let Ok(mut fast) = s.fast.lock() {
-                match value.get("type").and_then(Value::as_str) {
-                    Some("keydown") => {
-                        if let Some(k) = value.get("key").and_then(Value::as_str) {
-                            let norm = crate::policy::normalize_key_token(k);
-                            if matches!(norm.as_str(), "ctrl" | "alt" | "shift" | "meta")
-                                && !fast.held_modifiers.contains(&norm)
-                            {
-                                fast.held_modifiers.push(norm);
-                            }
-                        }
-                    }
-                    Some("keyup") => {
-                        if let Some(k) = value.get("key").and_then(Value::as_str) {
-                            let norm = crate::policy::normalize_key_token(k);
-                            fast.held_modifiers.retain(|m| m != &norm);
-                        }
-                    }
-                    Some("release_all") => {
-                        fast.held_modifiers.clear();
-                    }
-                    _ => {}
-                }
-            }
         }
         {
             let info = s.info.lock().await;
@@ -1116,6 +1109,31 @@ impl Manager {
             Ok(v) => {
                 info.lease.renew(now);
                 if let Some(a) = action {
+                    // Track held modifier keys only after the input command actually succeeded.
+                    if let Ok(mut fast) = s.fast.lock() {
+                        match value.get("type").and_then(Value::as_str) {
+                            Some("keydown") => {
+                                if let Some(k) = value.get("key").and_then(Value::as_str) {
+                                    let norm = crate::policy::normalize_key_token(k);
+                                    if matches!(norm.as_str(), "ctrl" | "alt" | "shift" | "meta")
+                                        && !fast.held_modifiers.contains(&norm)
+                                    {
+                                        fast.held_modifiers.push(norm);
+                                    }
+                                }
+                            }
+                            Some("keyup") => {
+                                if let Some(k) = value.get("key").and_then(Value::as_str) {
+                                    let norm = crate::policy::normalize_key_token(k);
+                                    fast.held_modifiers.retain(|m| m != &norm);
+                                }
+                            }
+                            Some("release_all") => {
+                                fast.held_modifiers.clear();
+                            }
+                            _ => {}
+                        }
+                    }
                     self.telemetry.inputs_total.fetch_add(1, Ordering::Relaxed);
                     info.last_action = Some(a.to_string());
                     info.last_action_ms = Some(crate::timeutil::now_ms());
@@ -1137,16 +1155,30 @@ impl Manager {
     pub async fn screenshot_for(
         &self,
         id: &str,
-        mut opts: ScreenshotOptions,
+        opts: ScreenshotOptions,
         timeout: Duration,
         actor: &AgentIdentity,
         now: Instant,
     ) -> Result<Value, ApiError> {
-        if opts.max_width.is_none() {
-            opts.max_width = self.cfg.screenshot_max_width;
-        }
-        if opts.quality.is_none() {
-            opts.quality = self.cfg.screenshot_quality;
+        self.screenshot_for_inner(id, opts, timeout, actor, now, true).await
+    }
+
+    async fn screenshot_for_inner(
+        &self,
+        id: &str,
+        mut opts: ScreenshotOptions,
+        timeout: Duration,
+        actor: &AgentIdentity,
+        now: Instant,
+        apply_defaults: bool,
+    ) -> Result<Value, ApiError> {
+        if apply_defaults {
+            if opts.max_width.is_none() {
+                opts.max_width = self.cfg.screenshot_max_width;
+            }
+            if opts.quality.is_none() {
+                opts.quality = self.cfg.screenshot_quality;
+            }
         }
         let session = self.get_for(id, actor).await?;
 
@@ -1277,6 +1309,7 @@ impl Manager {
                 }
                 if opts.grid {
                     fast.last_grid_dims = Some(opts.effective_grid_dims());
+                    fast.last_grid_crop = opts.crop;
                 }
                 if raw_gen > 0 {
                     fast.last_frame_gen = raw_gen;
@@ -1558,7 +1591,7 @@ impl Manager {
                     match self
                         .forward_for(
                             id,
-                            json!({"type": "mousemove", "x": px, "y": py}),
+                            json!({"type": "mousemove", "x": px, "y": py, "button": button}),
                             timeout,
                             Some("drag_path"),
                             actor,
@@ -1929,8 +1962,10 @@ impl Manager {
             crop,
             ..Default::default()
         };
+        // Always capture at native resolution for OCR so returned coordinates are never shifted by
+        // gateway `screenshot_max_width` downscaling.
         let shot = self
-            .screenshot_for(id, opts, Duration::from_secs(10), actor, now)
+            .screenshot_for_inner(id, opts, Duration::from_secs(10), actor, now, false)
             .await?;
         let b64 = shot
             .get("data")
@@ -2112,25 +2147,32 @@ impl Manager {
                 (found.center_x as i64, found.center_y as i64, json!({"mark": found}))
             }
             (None, Some(cell_str)) => {
-                let (native_dims, grid_dims) = {
+                let (native_dims, grid_dims, grid_crop) = {
                     let info = session.info.lock().await;
                     let status_dims = info
                         .last_status
                         .as_ref()
                         .and_then(|s| s.get("screen"))
                         .and_then(parse_screen_dims);
-                    let (fnat, fgrid) = session
+                    let (fnat, fgrid, fcrop) = session
                         .fast
                         .lock()
                         .ok()
-                        .map(|f| (f.native_dims, f.last_grid_dims))
-                        .unwrap_or((None, None));
-                    (status_dims.or(fnat), fgrid.unwrap_or((8, 6)))
+                        .map(|f| (f.native_dims, f.last_grid_dims, f.last_grid_crop))
+                        .unwrap_or((None, None, None));
+                    (status_dims.or(fnat), fgrid.unwrap_or((8, 6)), fcrop)
                 };
                 let (nw, nh) = native_dims.ok_or_else(|| {
                     ApiError::bad_request("grid click requires known screen dimensions (take a screenshot first)")
                 })?;
-                let (cx, cy) = image_util::parse_grid_cell(cell_str, nw, nh, grid_dims.0, grid_dims.1)?;
+                let (cx, cy) = if let Some(c) = grid_crop {
+                    let cw = c.width.min(nw.saturating_sub(c.x)).max(1);
+                    let ch = c.height.min(nh.saturating_sub(c.y)).max(1);
+                    let (lx, ly) = image_util::parse_grid_cell(cell_str, cw, ch, grid_dims.0, grid_dims.1)?;
+                    (lx.saturating_add(c.x as i64), ly.saturating_add(c.y as i64))
+                } else {
+                    image_util::parse_grid_cell(cell_str, nw, nh, grid_dims.0, grid_dims.1)?
+                };
                 (cx, cy, json!({"cell": cell_str.to_ascii_uppercase(), "grid": [grid_dims.0, grid_dims.1]}))
             }
             (Some(_), Some(_)) => {
@@ -2811,14 +2853,31 @@ impl Manager {
     /// Stop QA recording on a session and finalize `report.html` + `manifest.json`.
     pub async fn stop_recording_for(&self, id: &str, actor: &AgentIdentity, reason: &str) -> Result<Value, ApiError> {
         let s = self.get_for(id, actor).await?;
-        let view = {
+        let (mut view, export_paths) = {
             let mut guard = s.recorder.lock().unwrap();
             let Some(rec) = guard.as_mut() else {
                 return Err(ApiError::bad_request("no recording exists for this session"));
             };
-            rec.stop(reason);
-            rec.view()
+            let paths = rec.stop_metadata(reason);
+            (rec.view(), paths)
         };
+        if let Some((dir, frames_dir)) = export_paths {
+            let exported = tokio::time::timeout(
+                Duration::from_secs(60),
+                tokio::task::spawn_blocking(move || crate::recording::export_video_blocking(&dir, &frames_dir)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+            if let Some(mp4) = exported {
+                let mut guard = s.recorder.lock().unwrap();
+                if let Some(rec) = guard.as_mut() {
+                    rec.set_video_path(mp4);
+                    view = rec.view();
+                }
+            }
+        }
         s.info.lock().await.recording = Some(view.clone());
         Ok(view)
     }
@@ -2919,18 +2978,38 @@ impl Manager {
         if sent {
             let _ = tokio::time::timeout(TERMINATE_WAIT, rx).await;
         }
-        // Finalize any active QA recording so `report.html` is always written cleanly.
-        let rec_view = {
+        // Finalize any active QA recording so `report.html` is always written cleanly,
+        // running optional `ffmpeg` MP4 export off the async worker thread and without holding the mutex.
+        let (mut rec_view, export_paths) = {
             let mut guard = session.recorder.lock().unwrap();
             if let Some(rec) = guard.as_mut() {
-                if rec.is_active() {
-                    rec.stop(reason);
-                }
-                Some(rec.view())
+                let paths = if rec.is_active() {
+                    rec.stop_metadata(reason)
+                } else {
+                    None
+                };
+                (Some(rec.view()), paths)
             } else {
-                None
+                (None, None)
             }
         };
+        if let Some((dir, frames_dir)) = export_paths {
+            let exported = tokio::time::timeout(
+                Duration::from_secs(60),
+                tokio::task::spawn_blocking(move || crate::recording::export_video_blocking(&dir, &frames_dir)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+            if let Some(mp4) = exported {
+                let mut guard = session.recorder.lock().unwrap();
+                if let Some(rec) = guard.as_mut() {
+                    rec.set_video_path(mp4);
+                    rec_view = Some(rec.view());
+                }
+            }
+        }
         self.state_store.remove_port(session.ws_port.load(Ordering::Relaxed));
         self.telemetry.sessions_closed.fetch_add(1, Ordering::Relaxed);
         let (sid, owner) = {
@@ -3529,11 +3608,21 @@ async fn supervise(
                             &mut rx,
                         )
                         .await;
-                        if res.is_ok() {
-                            ever_connected = true;
-                            next_poll = tokio::time::Instant::now() + poll_connected;
+                        match res {
+                            Ok(()) => {
+                                ever_connected = true;
+                                next_poll = tokio::time::Instant::now() + poll_connected;
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(ref e) if e == "__terminated__" => {
+                                let _ = reply.send(Err("session terminated during reconnect".into()));
+                                break;
+                            }
+                            Err(e) => {
+                                record_disconnect(&mut *info.lock().await, e.clone());
+                                let _ = reply.send(Err(e));
+                            }
                         }
-                        let _ = reply.send(res);
                     }
                     Some(Cmd::Request { value, timeout, reply }) => {
                         let result = do_request(&mut ws, &info, ws_port, &value, timeout).await;

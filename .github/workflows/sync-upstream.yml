@@ -63,78 +63,21 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Sync upstream release tags
-        run: |
-          SYNCED=0
-          for ref in $(git for-each-ref --format='%(refname)' refs/tags/upstream-fetch/); do
-            tag="${ref#refs/tags/upstream-fetch/}"
-            up_sha=$(git rev-parse "${ref}^{}")
-            if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-              cur_sha=$(git rev-parse "refs/tags/${tag}^{}")
-              if [ "${cur_sha}" = "${up_sha}" ]; then
-                continue
-              fi
-              # Tag name collides with a fork release tag; mirror under upstream/<tag>.
-              mirror="upstream/${tag}"
-              if ! git rev-parse -q --verify "refs/tags/${mirror}" >/dev/null || [ "$(git rev-parse "refs/tags/${mirror}^{}")" != "${up_sha}" ]; then
-                git tag -f "${mirror}" "${up_sha}"
-                git push origin "refs/tags/${mirror}"
-                SYNCED=$((SYNCED + 1))
-              fi
-            else
-              git tag "${tag}" "${up_sha}"
-              git push origin "refs/tags/${tag}"
-              SYNCED=$((SYNCED + 1))
-            fi
-          done
-          echo "Synced ${SYNCED} upstream tag(s)."
-          echo "Synced **${SYNCED}** upstream tag(s)." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Merge upstream commits into main (or open PR on conflict/test failure)
+      - name: Merge upstream commits locally
+        id: merge
         if: steps.check.outputs.ahead != '0'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM_REPO: ${{ github.event.inputs.upstream_repo || 'spele1100/rustdesk-ai-remote' }}
           UPSTREAM_BRANCH: ${{ github.event.inputs.upstream_branch || 'main' }}
-          OPEN_PR_ONLY: ${{ github.event.inputs.open_pr_only || 'false' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           BRANCH="sync/upstream-${UPSTREAM_BRANCH}"
-          COMMITS=$(git log --oneline "main..upstream/${UPSTREAM_BRANCH}" | head -n 30)
-
+          git fetch origin "${BRANCH}" || true
           git checkout -B "${BRANCH}" main
           if git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
-            if (cd gateway && cargo test --locked); then
-              if [ "${OPEN_PR_ONLY}" = "true" ]; then
-                git push --force-with-lease origin "${BRANCH}"
-                BODY=$(printf "Automated weekly upstream sync from \`%s@%s\` (gateway tests passed).\n\n### Commits\n\`\`\`\n%s\n\`\`\`\n" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${COMMITS}")
-                if gh pr view "${BRANCH}" >/dev/null 2>&1; then
-                  gh pr edit "${BRANCH}" --body "${BODY}"
-                else
-                  gh pr create --base main --head "${BRANCH}" \
-                    --title "Sync upstream (${UPSTREAM_REPO}@${UPSTREAM_BRANCH})" \
-                    --body "${BODY}"
-                fi
-              else
-                git checkout main
-                git merge --ff-only "${BRANCH}"
-                git push origin main
-                echo "Merged upstream cleanly into \`main\` after passing \`cargo test --locked\`." >> "$GITHUB_STEP_SUMMARY"
-              fi
-            else
-              git push --force-with-lease origin "${BRANCH}"
-              BODY=$(printf "Automated weekly upstream sync from \`%s@%s\` merged cleanly, but \`gateway\` tests failed.\n\n### Commits\n\`\`\`\n%s\n\`\`\`\n" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${COMMITS}")
-              if gh pr view "${BRANCH}" >/dev/null 2>&1; then
-                gh pr edit "${BRANCH}" --body "${BODY}"
-              else
-                gh pr create --base main --head "${BRANCH}" \
-                  --title "Sync upstream (${UPSTREAM_REPO}@${UPSTREAM_BRANCH}) [tests failed]" \
-                  --body "${BODY}"
-              fi
-              exit 1
-            fi
+            echo "merged=true" >> "$GITHUB_OUTPUT"
           else
             git merge --abort || true
             {
@@ -148,3 +91,72 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+      - name: Run gateway tests on merged tree (isolated from GH_TOKEN)
+        id: tests
+        if: steps.merge.outputs.merged == 'true'
+        run: |
+          if (cd gateway && cargo test --locked); then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish merge or open PR
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: ${{ github.event.inputs.upstream_repo || 'spele1100/rustdesk-ai-remote' }}
+          UPSTREAM_BRANCH: ${{ github.event.inputs.upstream_branch || 'main' }}
+          OPEN_PR_ONLY: ${{ github.event.inputs.open_pr_only || 'false' }}
+          TESTS_PASSED: ${{ steps.tests.outputs.passed }}
+        run: |
+          BRANCH="sync/upstream-${UPSTREAM_BRANCH}"
+          COMMITS=$(git log --oneline "main..upstream/${UPSTREAM_BRANCH}" | head -n 30)
+
+          if [ "${TESTS_PASSED}" = "true" ]; then
+            if [ "${OPEN_PR_ONLY}" = "true" ]; then
+              git push --force-with-lease origin "${BRANCH}"
+              BODY=$(printf "Automated weekly upstream sync from \`%s@%s\` (gateway tests passed).\n\n### Commits\n\`\`\`\n%s\n\`\`\`\n" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${COMMITS}")
+              if gh pr view "${BRANCH}" >/dev/null 2>&1; then
+                gh pr edit "${BRANCH}" --body "${BODY}"
+              else
+                gh pr create --base main --head "${BRANCH}" \
+                  --title "Sync upstream (${UPSTREAM_REPO}@${UPSTREAM_BRANCH})" \
+                  --body "${BODY}"
+              fi
+            else
+              git checkout main
+              git merge --ff-only "${BRANCH}"
+              git push origin main
+              echo "Merged upstream cleanly into \`main\` after passing \`cargo test --locked\`." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            git push --force-with-lease origin "${BRANCH}"
+            BODY=$(printf "Automated weekly upstream sync from \`%s@%s\` merged cleanly, but \`gateway\` tests failed.\n\n### Commits\n\`\`\`\n%s\n\`\`\`\n" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${COMMITS}")
+            if gh pr view "${BRANCH}" >/dev/null 2>&1; then
+              gh pr edit "${BRANCH}" --body "${BODY}"
+            else
+              gh pr create --base main --head "${BRANCH}" \
+                --title "Sync upstream (${UPSTREAM_REPO}@${UPSTREAM_BRANCH}) [tests failed]" \
+                --body "${BODY}"
+            fi
+            exit 1
+          fi
+
+      - name: Mirror upstream release tags under upstream/*
+        if: steps.check.outputs.ahead == '0' || steps.tests.outputs.passed == 'true'
+        run: |
+          SYNCED=0
+          for ref in $(git for-each-ref --format='%(refname)' refs/tags/upstream-fetch/); do
+            tag="${ref#refs/tags/upstream-fetch/}"
+            up_sha=$(git rev-parse "${ref}^{}")
+            mirror="upstream/${tag}"
+            if ! git rev-parse -q --verify "refs/tags/${mirror}" >/dev/null || [ "$(git rev-parse "refs/tags/${mirror}^{}")" != "${up_sha}" ]; then
+              git tag -f "${mirror}" "${up_sha}"
+              git push origin "refs/tags/${mirror}"
+              SYNCED=$((SYNCED + 1))
+            fi
+          done
+          echo "Synced ${SYNCED} upstream tag(s) under upstream/*."
+          echo "Synced **${SYNCED}** upstream tag(s) under \`upstream/*\`." >> "$GITHUB_STEP_SUMMARY"

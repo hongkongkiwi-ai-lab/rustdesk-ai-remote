@@ -6,6 +6,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ocr_grid_marks_rich_input_step_trace_history_and_sliced_wait() {
     let tmp = std::env::temp_dir().join(format!("rd-mcp-agent-features-{}", std::process::id()));
@@ -40,7 +48,7 @@ async fn ocr_grid_marks_rich_input_step_trace_history_and_sliced_wait() {
         "{} --id {{target_id}} [-s {{server}}] [-k {{key}}] --ws-port {{ws_port}} --ws-bind {{ws_bind}} --parent-pid {{gateway_pid}}",
         common::MOCK
     );
-    let mut gateway = Command::new(common::GATEWAY)
+    let mut gateway = ChildGuard(Command::new(common::GATEWAY)
         .args([
             "--listen", "127.0.0.1:0",
             "--client-command", &client_cmd,
@@ -59,10 +67,10 @@ async fn ocr_grid_marks_rich_input_step_trace_history_and_sliced_wait() {
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap());
 
     let mut first = String::new();
-    std::io::BufReader::new(gateway.stdout.take().unwrap())
+    std::io::BufReader::new(gateway.0.stdout.take().unwrap())
         .read_line(&mut first)
         .unwrap();
     let addr = first.trim().strip_prefix("LISTENING ").expect("LISTENING line").to_string();
@@ -220,8 +228,7 @@ async fn ocr_grid_marks_rich_input_step_trace_history_and_sliced_wait() {
     assert_eq!(st, 409, "expected conflict on disconnect during wait: {wait_res}");
     assert!(elapsed < Duration::from_secs(3), "wait did not cancel promptly: {elapsed:?}");
 
-    let _ = gateway.kill();
-    let _ = gateway.wait();
+    drop(gateway);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -237,13 +244,15 @@ async fn unix_domain_socket_mcp_transport_serves_initialize_and_tools() {
     std::fs::create_dir_all(&tmp).unwrap();
     let sock_path = tmp.join("rd-mcp.sock");
 
-    let mut gateway = Command::new(common::GATEWAY)
-        .args(["--mcp-socket", sock_path.to_str().unwrap()])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let gateway = ChildGuard(
+        Command::new(common::GATEWAY)
+            .args(["--mcp-socket", sock_path.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     // Wait for socket file to appear.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -304,7 +313,6 @@ async fn unix_domain_socket_mcp_transport_serves_initialize_and_tools() {
     assert!(names.contains(&"click_text"), "missing click_text: {names:?}");
     assert!(names.contains(&"click_mark"), "missing click_mark: {names:?}");
 
-    let _ = gateway.kill();
-    let _ = gateway.wait();
+    drop(gateway);
     let _ = std::fs::remove_dir_all(&tmp);
 }

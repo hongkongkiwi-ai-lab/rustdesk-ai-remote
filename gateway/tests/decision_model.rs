@@ -204,7 +204,15 @@ min_confidence = 0.55
         "{} --id {{target_id}} [-s {{server}}] [-k {{key}}] --ws-port {{ws_port}} --ws-bind {{ws_bind}} --parent-pid {{gateway_pid}}",
         common::MOCK
     );
-    let mut gateway = Command::new(common::GATEWAY)
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut gateway = ChildGuard(Command::new(common::GATEWAY)
         .args([
             "--config",
             config_file.to_str().unwrap(),
@@ -228,10 +236,10 @@ min_confidence = 0.55
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap());
 
     let mut first = String::new();
-    std::io::BufReader::new(gateway.stdout.take().unwrap())
+    std::io::BufReader::new(gateway.0.stdout.take().unwrap())
         .read_line(&mut first)
         .unwrap();
     let addr = first.trim().strip_prefix("LISTENING ").expect("LISTENING").to_string();
@@ -319,7 +327,6 @@ min_confidence = 0.55
         .unwrap();
     assert_eq!(allowed.status().as_u16(), 200);
 
-    let _ = gateway.kill();
-    let _ = gateway.wait();
+    drop(gateway);
     jev_srv.abort();
 }

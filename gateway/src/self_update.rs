@@ -499,7 +499,9 @@ fn check_dir_writable(dir: &Path) -> Result<(), String> {
 fn libc_o_nofollow() -> i32 {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
     { 0x0100 }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    { 0o100000 }
+    #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
     { 0o400000 }
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "linux")))]
     { 0 }
@@ -513,11 +515,17 @@ fn extract_and_install(
     force: bool,
 ) -> Result<Vec<&'static str>, String> {
     let stage = install_dir.join(format!(".rd-mcp-update-{:016x}", random_u64()));
-    fs::create_dir(&stage).map_err(|e| format!("cannot create staging dir {}: {e}", stage.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .map_err(|e| format!("cannot create staging dir {}: {e}", stage.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(&stage).map_err(|e| format!("cannot create staging dir {}: {e}", stage.display()))?;
     }
     let archive_path = stage.join(asset_name);
     if let Err(e) = fs::write(&archive_path, archive_bytes) {
@@ -525,8 +533,15 @@ fn extract_and_install(
         return Err(format!("cannot write archive {}: {e}", archive_path.display()));
     }
 
-    let status = Command::new("tar")
-        .args(["-xzf", archive_path.to_str().unwrap_or(""), "-C", stage.to_str().unwrap_or("")])
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&stage)
+        .arg("--no-same-owner")
+        .arg("--no-same-permissions");
+    let status = tar_cmd
         .status()
         .map_err(|e| {
             let _ = fs::remove_dir_all(&stage);

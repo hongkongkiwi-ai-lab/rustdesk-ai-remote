@@ -176,8 +176,18 @@ impl SessionRecorder {
 
     /// Finalize recording: write HTML QA timeline report, optional MP4, and final manifest.
     pub fn stop(&mut self, reason: &str) {
+        if let Some((dir, frames_dir)) = self.stop_metadata(reason) {
+            if let Some(mp4) = export_video_blocking(&dir, &frames_dir) {
+                self.set_video_path(mp4);
+            }
+        }
+    }
+
+    /// Finalize recording metadata and HTML report without running `ffmpeg` synchronously.
+    /// Returns `Some((dir, frames_dir))` if MP4 export should be run asynchronously.
+    pub fn stop_metadata(&mut self, reason: &str) -> Option<(PathBuf, PathBuf)> {
         if !self.is_active() {
-            return;
+            return None;
         }
         self.append_event("recording_stopped", json!({ "reason": reason }));
         self.ended_ms = Some(timeutil::now_ms());
@@ -186,9 +196,17 @@ impl SessionRecorder {
         if let Ok(report) = self.write_html_report() {
             self.report_path = Some(report);
         }
+        self.write_manifest();
         if self.export_video && self.frame_count > 0 {
-            self.video_path = self.try_export_video();
+            Some((self.dir.clone(), self.frames_dir.clone()))
+        } else {
+            None
         }
+    }
+
+    /// Record the exported MP4 path and update `manifest.json`.
+    pub fn set_video_path(&mut self, path: PathBuf) {
+        self.video_path = Some(path);
         self.write_manifest();
     }
 
@@ -303,53 +321,53 @@ impl SessionRecorder {
         writeln!(f, "</body></html>")?;
         Ok(path)
     }
+}
 
-    /// Best-effort MP4 export via `ffmpeg` concat demuxer. Never fails the recording if unavailable.
-    fn try_export_video(&self) -> Option<PathBuf> {
-        let mut frames: Vec<PathBuf> = fs::read_dir(&self.frames_dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        frames.sort();
-        if frames.is_empty() {
-            return None;
+/// Best-effort MP4 export via `ffmpeg` concat demuxer. Never fails the recording if unavailable.
+pub fn export_video_blocking(dir: &Path, frames_dir: &Path) -> Option<PathBuf> {
+    let mut frames: Vec<PathBuf> = fs::read_dir(frames_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    frames.sort();
+    if frames.is_empty() {
+        return None;
+    }
+    let concat_path = dir.join("frames.ffconcat");
+    let mut list = String::from("ffconcat version 1.0\n");
+    for p in &frames {
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            list.push_str(&format!("file 'frames/{name}'\nduration 1\n"));
         }
-        let concat_path = self.dir.join("frames.ffconcat");
-        let mut list = String::from("ffconcat version 1.0\n");
-        for p in &frames {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                list.push_str(&format!("file 'frames/{name}'\nduration 1\n"));
-            }
-        }
-        if let Some(last) = frames.last().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
-            list.push_str(&format!("file 'frames/{last}'\n"));
-        }
-        write_private_file(&concat_path, list.as_bytes()).ok()?;
-        let out_mp4 = self.dir.join("session.mp4");
-        let status = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f", "concat",
-                "-safe", "0",
-                "-i", concat_path.to_str()?,
-                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                out_mp4.to_str()?,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()?;
-        let _ = fs::remove_file(&concat_path);
-        if status.success() {
-            set_private_file_perms(&out_mp4);
-            Some(out_mp4)
-        } else {
-            None
-        }
+    }
+    if let Some(last) = frames.last().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        list.push_str(&format!("file 'frames/{last}'\n"));
+    }
+    write_private_file(&concat_path, list.as_bytes()).ok()?;
+    let out_mp4 = dir.join("session.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", concat_path.to_str()?,
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            out_mp4.to_str()?,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    let _ = fs::remove_file(&concat_path);
+    if status.success() {
+        set_private_file_perms(&out_mp4);
+        Some(out_mp4)
+    } else {
+        None
     }
 }
 

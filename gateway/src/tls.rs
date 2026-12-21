@@ -83,7 +83,15 @@ pub async fn serve_tls(listener: TcpListener, app: Router, acceptor: TlsAcceptor
                 let mut svc = service.clone();
                 async move { svc.call(req).await }
             });
-            if let Err(e) = Builder::new(TokioExecutor::new())
+            let mut builder = Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .header_read_timeout(std::time::Duration::from_secs(15));
+            builder
+                .http2()
+                .keep_alive_interval(std::time::Duration::from_secs(30))
+                .keep_alive_timeout(std::time::Duration::from_secs(15));
+            if let Err(e) = builder
                 .serve_connection_with_upgrades(io, hyper_svc)
                 .await
             {

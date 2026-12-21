@@ -170,9 +170,23 @@ fn main() {
             let ft_key = key.clone();
             let ft_token = token.clone();
             let ft_password = password.clone();
+            let ft_os_user = os_username.clone();
+            let ft_os_pass = os_password.clone();
+            let ft_totp = totp_code.clone();
             let ft_bridge = bridge.clone();
             tokio::spawn(async move {
-                run_file_transfer_worker(file_rx, ft_id, ft_key, ft_token, ft_password, ft_bridge).await;
+                run_file_transfer_worker(
+                    file_rx,
+                    ft_id,
+                    ft_key,
+                    ft_token,
+                    ft_password,
+                    ft_os_user,
+                    ft_os_pass,
+                    ft_totp,
+                    ft_bridge,
+                )
+                .await;
             });
         }
 
@@ -183,9 +197,23 @@ fn main() {
             let t_key = key.clone();
             let t_token = token.clone();
             let t_password = password.clone();
+            let t_os_user = os_username.clone();
+            let t_os_pass = os_password.clone();
+            let t_totp = totp_code.clone();
             let t_bridge = bridge.clone();
             tokio::spawn(async move {
-                run_terminal_worker(term_rx, t_id, t_key, t_token, t_password, t_bridge).await;
+                run_terminal_worker(
+                    term_rx,
+                    t_id,
+                    t_key,
+                    t_token,
+                    t_password,
+                    t_os_user,
+                    t_os_pass,
+                    t_totp,
+                    t_bridge,
+                )
+                .await;
             });
         }
 
@@ -226,6 +254,20 @@ fn main() {
                 let mut decode_rx = bridge.take_frame_decode_requests();
                 let bridge_for_decode = bridge.clone();
                 let mut disconnect_reason = String::new();
+                // Serialized command worker so timed input sequences (`DoubleClick`, `Drag`,
+                // `KeyPress`, `Hotkey`, `NamedKey`, `ctrl_alt_del`) never stall the main
+                // `select!` loop's outbound writes, video frame reads, or heartbeat handling.
+                let (cmd_worker_tx, mut cmd_worker_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ws_bridge::WsCommand>();
+                {
+                    let worker_handler = handler.clone();
+                    let worker_bridge = bridge.clone();
+                    tokio::spawn(async move {
+                        while let Some(cmd) = cmd_worker_rx.recv().await {
+                            handle_command_async(cmd, &worker_handler, &worker_bridge).await;
+                        }
+                    });
+                }
 
                 loop {
                     let read_timeout_ms: u64 = if waiting_for_accept && !authenticated { 120_000 } else { config::READ_TIMEOUT };
@@ -462,8 +504,7 @@ fn main() {
                                 }
                                 Some(cmd) => {
                                     if authenticated {
-                                        // Handle screenshot request specially
-                                        handle_command(cmd, &handler, &bridge, &mut stream).await;
+                                        let _ = cmd_worker_tx.send(cmd);
                                     }
                                 }
                                 None => {
@@ -497,6 +538,7 @@ fn main() {
                 // rejects new commands/decodes immediately, and keep serving
                 // `status` until the process is killed.
                 bridge.set_disconnected(&disconnect_reason);
+                drop(cmd_worker_tx);
                 drop(command_rx);
                 drop(decode_rx);
                 std::future::pending::<()>().await;
@@ -535,6 +577,9 @@ async fn run_terminal_worker(
     key: String,
     token: String,
     password: String,
+    os_username: String,
+    os_password: String,
+    totp_code: String,
     bridge: Arc<ws_bridge::WsBridge>,
 ) {
     let mut active_stream: Option<Stream> = None;
@@ -554,13 +599,43 @@ async fn run_terminal_worker(
                 serde_json::json!({"type": "ok"})
             }
             ws_bridge::TerminalOp::Open { rows, cols } => {
-                match ensure_terminal_stream(&mut active_stream, &mut terminal_open, rows, cols, &id, &key, &token, &password, bridge.clone()).await {
+                match ensure_terminal_stream(
+                    &mut active_stream,
+                    &mut terminal_open,
+                    rows,
+                    cols,
+                    &id,
+                    &key,
+                    &token,
+                    &password,
+                    &os_username,
+                    &os_password,
+                    &totp_code,
+                    bridge.clone(),
+                )
+                .await
+                {
                     Ok(()) => serde_json::json!({"type": "ok", "terminal_id": 1, "rows": rows, "cols": cols}),
                     Err(e) => serde_json::json!({"type": "error", "message": e}),
                 }
             }
             ws_bridge::TerminalOp::Write { data } => {
-                if let Err(e) = ensure_terminal_stream(&mut active_stream, &mut terminal_open, 24, 80, &id, &key, &token, &password, bridge.clone()).await {
+                if let Err(e) = ensure_terminal_stream(
+                    &mut active_stream,
+                    &mut terminal_open,
+                    24,
+                    80,
+                    &id,
+                    &key,
+                    &token,
+                    &password,
+                    &os_username,
+                    &os_password,
+                    &totp_code,
+                    bridge.clone(),
+                )
+                .await
+                {
                     serde_json::json!({"type": "error", "message": e})
                 } else if let Some(s) = active_stream.as_mut() {
                     let mut td = TerminalData::new();
@@ -595,7 +670,22 @@ async fn run_terminal_worker(
                 }
             }
             ws_bridge::TerminalOp::Exec { command, timeout_ms } => {
-                if let Err(e) = ensure_terminal_stream(&mut active_stream, &mut terminal_open, 24, 120, &id, &key, &token, &password, bridge.clone()).await {
+                if let Err(e) = ensure_terminal_stream(
+                    &mut active_stream,
+                    &mut terminal_open,
+                    24,
+                    120,
+                    &id,
+                    &key,
+                    &token,
+                    &password,
+                    &os_username,
+                    &os_password,
+                    &totp_code,
+                    bridge.clone(),
+                )
+                .await
+                {
                     serde_json::json!({"type": "error", "message": e})
                 } else if let Some(s) = active_stream.as_mut() {
                     let nonce = std::time::SystemTime::now()
@@ -661,13 +751,16 @@ async fn ensure_terminal_stream(
     key: &str,
     token: &str,
     password: &str,
+    os_username: &str,
+    os_password: &str,
+    totp_code: &str,
     bridge: Arc<ws_bridge::WsBridge>,
 ) -> Result<(), String> {
     if slot.is_some() && *is_open {
         return Ok(());
     }
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
-    let handler = HeadlessSession::new(id, password, sender, bridge);
+    let handler = HeadlessSession::with_os_credentials(id, password, os_username, os_password, sender, bridge);
     handler.get_lch().write().unwrap().initialize(
         id.to_owned(),
         ConnType::TERMINAL,
@@ -685,6 +778,7 @@ async fn ensure_terminal_stream(
         .0;
 
     let mut authed = false;
+    let mut totp_sent = false;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while !authed && tokio::time::Instant::now() < deadline {
         tokio::select! {
@@ -695,9 +789,31 @@ async fn ensure_terminal_stream(
                             Some(message::Union::Hash(hash)) => {
                                 handler.handle_hash(password, hash, &mut Default::default(), &mut stream).await;
                             }
+                            Some(message::Union::Auth2fa(_)) => {
+                                if !totp_code.is_empty() {
+                                    let mut msg = Message::new();
+                                    msg.set_auth_2fa(Auth2FA {
+                                        code: totp_code.to_string(),
+                                        ..Default::default()
+                                    });
+                                    allow_err!(stream.send(&msg).await);
+                                }
+                            }
                             Some(message::Union::LoginResponse(lr)) => match lr.union {
                                 Some(login_response::Union::PeerInfo(_)) => authed = true,
-                                Some(login_response::Union::Error(e)) => return Err(format!("terminal login failed: {e}")),
+                                Some(login_response::Union::Error(e)) => {
+                                    if e == client::REQUIRE_2FA && !totp_code.is_empty() && !totp_sent {
+                                        totp_sent = true;
+                                        let mut msg = Message::new();
+                                        msg.set_auth_2fa(Auth2FA {
+                                            code: totp_code.to_string(),
+                                            ..Default::default()
+                                        });
+                                        allow_err!(stream.send(&msg).await);
+                                    } else {
+                                        return Err(format!("terminal login failed: {e}"));
+                                    }
+                                }
                                 _ => {}
                             },
                             Some(message::Union::TestDelay(t)) => {
@@ -812,12 +928,27 @@ async fn run_file_transfer_worker(
     key: String,
     token: String,
     password: String,
+    os_username: String,
+    os_password: String,
+    totp_code: String,
     bridge: Arc<ws_bridge::WsBridge>,
 ) {
     let mut job_seq: i32 = 1;
     while let Some(req) = rx.recv().await {
         job_seq = job_seq.wrapping_add(1).max(1);
-        let resp = execute_file_op(req.op, job_seq, &id, &key, &token, &password, bridge.clone()).await;
+        let resp = execute_file_op(
+            req.op,
+            job_seq,
+            &id,
+            &key,
+            &token,
+            &password,
+            &os_username,
+            &os_password,
+            &totp_code,
+            bridge.clone(),
+        )
+        .await;
         let _ = req.reply.send(resp);
     }
 }
@@ -829,12 +960,15 @@ async fn execute_file_op(
     key: &str,
     token: &str,
     password: &str,
+    os_username: &str,
+    os_password: &str,
+    totp_code: &str,
     bridge: Arc<ws_bridge::WsBridge>,
 ) -> serde_json::Value {
     use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
-    let handler = HeadlessSession::new(id, password, sender, bridge);
+    let handler = HeadlessSession::with_os_credentials(id, password, os_username, os_password, sender, bridge);
     handler.get_lch().write().unwrap().initialize(
         id.to_owned(),
         ConnType::FILE_TRANSFER,
@@ -853,6 +987,7 @@ async fn execute_file_op(
 
     // Authenticate the FILE_TRANSFER stream.
     let mut authed = false;
+    let mut totp_sent = false;
     let auth_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while !authed && tokio::time::Instant::now() < auth_deadline {
         tokio::select! {
@@ -864,10 +999,30 @@ async fn execute_file_op(
                                 Some(message::Union::Hash(hash)) => {
                                     handler.handle_hash(password, hash, &mut Default::default(), &mut stream).await;
                                 }
+                                Some(message::Union::Auth2fa(_)) => {
+                                    if !totp_code.is_empty() {
+                                        let mut msg = Message::new();
+                                        msg.set_auth_2fa(Auth2FA {
+                                            code: totp_code.to_string(),
+                                            ..Default::default()
+                                        });
+                                        allow_err!(stream.send(&msg).await);
+                                    }
+                                }
                                 Some(message::Union::LoginResponse(lr)) => match lr.union {
                                     Some(login_response::Union::PeerInfo(_)) => authed = true,
                                     Some(login_response::Union::Error(e)) => {
-                                        return serde_json::json!({"type": "error", "message": format!("File transfer login failed: {e}")});
+                                        if e == client::REQUIRE_2FA && !totp_code.is_empty() && !totp_sent {
+                                            totp_sent = true;
+                                            let mut msg = Message::new();
+                                            msg.set_auth_2fa(Auth2FA {
+                                                code: totp_code.to_string(),
+                                                ..Default::default()
+                                            });
+                                            allow_err!(stream.send(&msg).await);
+                                        } else {
+                                            return serde_json::json!({"type": "error", "message": format!("File transfer login failed: {e}")});
+                                        }
                                     }
                                     _ => {}
                                 },
@@ -1004,7 +1159,25 @@ async fn execute_file_op(
             if let Err(e) = stream.send(&base::fs::new_done(job_id, 0)).await {
                 return serde_json::json!({"type": "error", "message": format!("upload finalize failed: {e}")});
             }
-            serde_json::json!({"type": "ok", "path": path, "bytes": raw.len()})
+            // Wait for peer confirmation (`FileResponse::Done` or `FileResponse::Error`) before
+            // dropping the FILE_TRANSFER stream so remote write errors are surfaced and the stream
+            // isn't closed mid-flush.
+            while let Ok(Some(Ok(bytes))) = timeout(15_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Done(d)) if d.id == job_id => {
+                                return serde_json::json!({"type": "ok", "path": path, "bytes": raw.len()});
+                            }
+                            Some(file_response::Union::Error(e)) if e.id == job_id || e.id == 0 => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "error", "message": format!("upload timed out waiting for peer confirmation for {path}")})
         }
         ws_bridge::FileOp::Mkdir { path } => {
             let mut fa = FileAction::new();
@@ -1164,7 +1337,8 @@ fn decode_latest_frame(codec: VideoCodec, frames: &[(Vec<u8>, i64)], w: i32, h: 
         return Ok(None);
     }
     let bytes = std::fs::read(&tmp_path)?;
-    let _ = std::fs::rename(&tmp_path, out_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    let _ = out_path;
     Ok(Some(bytes))
 }
 
@@ -1260,7 +1434,7 @@ const SCROLL_MAX_NOTCHES: i32 = 10;
 fn command_pos(cmd: &ws_bridge::WsCommand) -> Option<(i32, i32)> {
     use ws_bridge::WsCommand as C;
     Some(match cmd {
-        C::MouseMove { x, y }
+        C::MouseMove { x, y, .. }
         | C::Click { x, y, .. }
         | C::RightClick { x, y, .. }
         | C::DoubleClick { x, y, .. }
@@ -1407,8 +1581,16 @@ async fn handle_command(
     bridge: &ws_bridge::WsBridge,
     stream: &mut Stream,
 ) {
-    use librustdesk::client::Interface;
     let _ = stream;
+    handle_command_async(cmd, handler, bridge).await;
+}
+
+async fn handle_command_async(
+    cmd: ws_bridge::WsCommand,
+    handler: &HeadlessSession,
+    bridge: &ws_bridge::WsBridge,
+) {
+    use librustdesk::client::Interface;
     const MOVE: i32 = crate::common::input::MOUSE_TYPE_MOVE;
     const DOWN: i32 = crate::common::input::MOUSE_TYPE_DOWN;
     const UP: i32 = crate::common::input::MOUSE_TYPE_UP;
@@ -1433,7 +1615,13 @@ async fn handle_command(
         bridge.set_pointer(x, y);
     }
     match cmd {
-        ws_bridge::WsCommand::MouseMove { x, y } => mouse(MOVE, x, y),
+        ws_bridge::WsCommand::MouseMove { x, y, button } => {
+            let mask = match button.as_deref() {
+                Some(b) => MOVE | button_mask(Some(b)) << 3,
+                None => MOVE,
+            };
+            mouse(mask, x, y);
+        }
         ws_bridge::WsCommand::Click { x, y, alt, ctrl, shift, command } => {
             client::send_mouse(MOVE, x, y, alt, ctrl, shift, command, handler);
             client::send_mouse(DOWN | LEFT << 3, x, y, alt, ctrl, shift, command, handler);
@@ -1467,7 +1655,7 @@ async fn handle_command(
         ws_bridge::WsCommand::Drag { x1, y1, x2, y2, duration_ms } => {
             press(DOWN | LEFT << 3, x1, y1);
             let steps = 30;
-            let dur = duration_ms.unwrap_or(300);
+            let dur = duration_ms.unwrap_or(300).clamp(1, 10_000);
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
                 let mx = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
@@ -1845,11 +2033,17 @@ mod frame_freshness_tests {
         let png = png.to_str().unwrap();
 
         // Buffer holding all three frames, as the session loop does between two keyframes.
-        assert!(decode_latest_frame(VideoCodec::Vp9, &frames, 64, 64, png).unwrap());
+        let bytes1 = decode_latest_frame(VideoCodec::Vp9, &frames, 64, 64, png)
+            .unwrap()
+            .expect("decoded frame bytes");
+        std::fs::write(png, &bytes1).unwrap();
         assert!(near(first_pixel(std::path::Path::new(png)), [0, 0, 254]), "got the first frame, not the newest");
 
         // The same after the buffer was rewritten with a new batch.
-        assert!(decode_latest_frame(VideoCodec::Vp9, &frames[..2], 64, 64, png).unwrap());
+        let bytes2 = decode_latest_frame(VideoCodec::Vp9, &frames[..2], 64, 64, png)
+            .unwrap()
+            .expect("decoded frame bytes");
+        std::fs::write(png, &bytes2).unwrap();
         assert!(near(first_pixel(std::path::Path::new(png)), [0, 254, 0]), "got the first frame, not the newest");
     }
 
@@ -2091,7 +2285,7 @@ mod input_tests {
             ws_bridge::WsCommand::KeyUp { key: "65".into() },
             ws_bridge::WsCommand::KeyDown { key: "9".into() },
             ws_bridge::WsCommand::MouseUp { x: 1, y: 2, button: None },
-            ws_bridge::WsCommand::MouseMove { x: 7, y: 8 },
+            ws_bridge::WsCommand::MouseMove { x: 7, y: 8, button: None },
             ws_bridge::WsCommand::ReleaseAll,
             ws_bridge::WsCommand::ReleaseAll,
         ]).await;
@@ -2148,7 +2342,7 @@ mod input_tests {
 
         // The last pointer position, not (0, 0) — `nav` sends no position change.
         let (w, bridge) = run(vec![
-            ws_bridge::WsCommand::MouseMove { x: 300, y: 400 },
+            ws_bridge::WsCommand::MouseMove { x: 300, y: 400, button: None },
             nav(NavAction::Back),
             nav(NavAction::Home),
         ]).await;

@@ -445,9 +445,8 @@ async fn bad_requests_are_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_stderr_lines_reach_the_gateway_log() {
     const PASSWORD: &str = "pw-SECRET-stderr-9931";
-    // Inherited by the gateway and so by every mock it starts; only this test looks at it.
-    std::env::set_var("MOCK_STDERR_LINES", "5");
-    let h = Harness::start(41, &[]).await;
+    // Passed only to this test's gateway child (never mutating the test runner process environment).
+    let h = Harness::start_with_env(41, &[], &[("MOCK_STDERR_LINES", "5")]).await;
     let id = h
         .create_full(&json!({"target_id": "100000041", "password": PASSWORD}))
         .await["id"]
@@ -472,7 +471,6 @@ async fn client_stderr_lines_reach_the_gateway_log() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    std::env::remove_var("MOCK_STDERR_LINES");
     for i in 1..=5 {
         assert!(tagged(&log, &probe(i)), "missing probe {i} in\n{log}");
     }

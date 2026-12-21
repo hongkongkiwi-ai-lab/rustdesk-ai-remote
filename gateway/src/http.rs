@@ -144,16 +144,19 @@ async fn security_headers_and_origin(
     next: Next,
 ) -> Response {
     let cfg = manager.config();
-    if cfg.listen.ip().is_loopback() && !cfg.allowed_hosts.iter().any(|h| h == "*") {
+    let enforce_hosts = (cfg.listen.ip().is_loopback() || !cfg.allowed_hosts.is_empty())
+        && !cfg.allowed_hosts.iter().any(|h| h == "*");
+    if enforce_hosts {
+        let allow_loopback = cfg.listen.ip().is_loopback();
         if let Some(host_hdr) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
-            if !is_allowed_loopback_host(host_hdr, &cfg.allowed_hosts) {
-                return ApiError::forbidden("disallowed Host header on loopback listener")
+            if !is_allowed_host(host_hdr, &cfg.allowed_hosts, allow_loopback) {
+                return ApiError::forbidden("disallowed Host header")
                     .into_response();
             }
         }
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            if !is_allowed_loopback_origin(origin, &cfg.allowed_hosts) {
-                return ApiError::forbidden("cross-origin browser request rejected on loopback listener")
+            if !is_allowed_origin(origin, &cfg.allowed_hosts, allow_loopback) {
+                return ApiError::forbidden("cross-origin browser request rejected")
                     .into_response();
             }
         }
@@ -175,7 +178,7 @@ async fn security_headers_and_origin(
     resp
 }
 
-fn is_allowed_loopback_host(host_header: &str, allowed_hosts: &[String]) -> bool {
+fn is_allowed_host(host_header: &str, allowed_hosts: &[String], allow_loopback: bool) -> bool {
     let trimmed = host_header.trim();
     if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') || trimmed.contains('\\') {
         return false;
@@ -191,13 +194,13 @@ fn is_allowed_loopback_host(host_header: &str, allowed_hosts: &[String]) -> bool
         return false;
     };
     let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    matches!(host_unbracketed, "localhost" | "127.0.0.1" | "::1")
+    (allow_loopback && matches!(host_unbracketed, "localhost" | "127.0.0.1" | "::1"))
         || allowed_hosts
             .iter()
             .any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(host_unbracketed) || a.eq_ignore_ascii_case(trimmed))
 }
 
-fn is_allowed_loopback_origin(origin: &str, allowed_hosts: &[String]) -> bool {
+fn is_allowed_origin(origin: &str, allowed_hosts: &[String], allow_loopback: bool) -> bool {
     let Ok(url) = reqwest::Url::parse(origin) else {
         return false;
     };
@@ -220,7 +223,7 @@ fn is_allowed_loopback_origin(origin: &str, allowed_hosts: &[String]) -> bool {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
     };
-    matches!(host_unbracketed, "localhost" | "127.0.0.1" | "::1")
+    (allow_loopback && matches!(host_unbracketed, "localhost" | "127.0.0.1" | "::1"))
         || allowed_hosts.iter().any(|a| {
             a.eq_ignore_ascii_case(host)
                 || a.eq_ignore_ascii_case(host_unbracketed)
@@ -892,16 +895,22 @@ mod tests {
 
     #[test]
     fn loopback_origin_and_host_reject_spoofing() {
-        assert!(is_allowed_loopback_origin("http://localhost:3000", &[]));
-        assert!(is_allowed_loopback_origin("http://127.0.0.1:8090", &[]));
-        assert!(is_allowed_loopback_origin("http://[::1]:8090", &[]));
-        assert!(!is_allowed_loopback_origin("http://localhost:80@evil.com", &[]));
-        assert!(!is_allowed_loopback_origin("http://[::1]evil.com", &[]));
-        assert!(!is_allowed_loopback_origin("https://evil.com", &[]));
-        assert!(!is_allowed_loopback_origin("http://localhost/path", &[]));
-        assert!(is_allowed_loopback_host("127.0.0.1:8090", &[]));
-        assert!(is_allowed_loopback_host("localhost:8090", &[]));
-        assert!(!is_allowed_loopback_host("evil.com:8090", &[]));
-        assert!(!is_allowed_loopback_host("localhost@evil.com", &[]));
+        assert!(is_allowed_origin("http://localhost:3000", &[], true));
+        assert!(is_allowed_origin("http://127.0.0.1:8090", &[], true));
+        assert!(is_allowed_origin("http://[::1]:8090", &[], true));
+        assert!(!is_allowed_origin("http://localhost:80@evil.com", &[], true));
+        assert!(!is_allowed_origin("http://[::1]evil.com", &[], true));
+        assert!(!is_allowed_origin("https://evil.com", &[], true));
+        assert!(!is_allowed_origin("http://localhost/path", &[], true));
+        assert!(is_allowed_host("127.0.0.1:8090", &[], true));
+        assert!(is_allowed_host("localhost:8090", &[], true));
+        assert!(!is_allowed_host("evil.com:8090", &[], true));
+        assert!(!is_allowed_host("localhost@evil.com", &[], true));
+        // Non-loopback listener with explicit allowed_hosts enforces the allowlist.
+        let allowed = vec!["gw.example.com".to_string()];
+        assert!(is_allowed_host("gw.example.com:8090", &allowed, false));
+        assert!(!is_allowed_host("127.0.0.1:8090", &allowed, false));
+        assert!(is_allowed_origin("https://gw.example.com", &allowed, false));
+        assert!(!is_allowed_origin("https://evil.com", &allowed, false));
     }
 }

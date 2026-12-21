@@ -54,9 +54,14 @@ impl Platform {
 #[derive(Debug, PartialEq, serde::Deserialize)]
 #[serde(tag = "type")]
 pub enum WsCommand {
-    /// Move mouse to (x, y).
+    /// Move mouse to (x, y), optionally carrying a held mouse button mask (e.g. during drag_path).
     #[serde(rename = "mousemove")]
-    MouseMove { x: i32, y: i32 },
+    MouseMove {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: Option<String>,
+    },
     /// Left click at (x, y).
     ///
     /// The four modifiers are optional and default to `false` (live 2026-12-12: `{"type":"click",

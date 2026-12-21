@@ -649,7 +649,7 @@ pub enum SafetyVerdict {
     Deny,
 }
 
-type OcrMatchCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], Option<(usize, f64)>>>>;
+type OcrMatchCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], Option<(String, f64)>>>>;
 
 /// Reusable async HTTP client for System-1 decision model calls.
 #[derive(Clone, Debug)]
@@ -915,7 +915,18 @@ impl DecisionClient {
         let cache_key = crate::policy::sha256_bytes(cache_fingerprint.as_bytes());
         if let Ok(cache) = self.ocr_cache.lock() {
             if let Some(hit) = cache.get(&cache_key) {
-                return Ok(*hit);
+                match hit {
+                    None => return Ok(None),
+                    Some((cached_norm, conf)) => {
+                        if norm_counts.get(cached_norm).copied().unwrap_or(0) == 1 {
+                            if let Some((idx, _)) = boxes.iter().enumerate().find(|(_, b)| {
+                                crate::ocr::normalize_label(&sanitize_prompt_field(&b.text, 80)) == *cached_norm
+                            }) {
+                                return Ok(Some((idx, *conf)));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -943,26 +954,26 @@ impl DecisionClient {
             )
             .await?;
 
-        let result = if matches!(decision.value.as_str(), "none" | "missing" | "ambiguous" | "different_action")
+        let (result, cached_val) = if matches!(decision.value.as_str(), "none" | "missing" | "ambiguous" | "different_action")
             || decision.confidence < self.cfg.min_confidence
         {
-            None
+            (None, None)
         } else if let Some(&idx) = key_to_index.get(&decision.value) {
             let norm = crate::ocr::normalize_label(&sanitize_prompt_field(&boxes[idx].text, 80));
             if norm_counts.get(&norm).copied().unwrap_or(0) > 1 {
-                None
+                (None, None)
             } else {
-                Some((idx, decision.confidence))
+                (Some((idx, decision.confidence)), Some((norm, decision.confidence)))
             }
         } else {
-            None
+            (None, None)
         };
 
         if let Ok(mut cache) = self.ocr_cache.lock() {
             if cache.len() >= 256 {
                 cache.clear();
             }
-            cache.insert(cache_key, result);
+            cache.insert(cache_key, cached_val);
         }
         Ok(result)
     }

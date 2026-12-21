@@ -32,12 +32,28 @@ impl Harness {
     }
 
     pub async fn start_with(n: u16, extra: &[&str], default_server: bool, token: Option<&str>) -> Self {
-        Self::launch(Path::new(GATEWAY), true, n, extra, default_server, token).await
+        Self::launch_with_env(Path::new(GATEWAY), true, n, extra, default_server, token, &[]).await
+    }
+
+    pub async fn start_with_env(n: u16, extra: &[&str], env_vars: &[(&str, &str)]) -> Self {
+        Self::launch_with_env(Path::new(GATEWAY), true, n, extra, true, Some(TOKEN), env_vars).await
     }
 
     /// `launch` with the usual gateway binary; `mock_command = false` leaves `--client-command`
     /// to the gateway's own default.
     pub async fn launch(exe: &Path, mock_command: bool, n: u16, extra: &[&str], default_server: bool, token: Option<&str>) -> Self {
+        Self::launch_with_env(exe, mock_command, n, extra, default_server, token, &[]).await
+    }
+
+    pub async fn launch_with_env(
+        exe: &Path,
+        mock_command: bool,
+        n: u16,
+        extra: &[&str],
+        default_server: bool,
+        token: Option<&str>,
+        env_vars: &[(&str, &str)],
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("rd-mcp-test-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -70,6 +86,9 @@ impl Harness {
         }
         cmd.args(extra);
         cmd.env("RUST_LOG", "debug").env("MOCK_STATE_FILE", &state_file).env("MOCK_LOG_FILE", &mock_log);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
         // The mock compares its stdin with this file (dummy data a test writes) and reports the result.
         cmd.env("MOCK_EXPECTED_STDIN_FILE", dir.join("stdin.expected"));
         if let Some(t) = token {

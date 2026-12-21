@@ -330,7 +330,8 @@ impl AgentIdentity {
 
     pub fn filter_devices<'a>(&self, devices: &'a [Device]) -> Vec<&'a Device> {
         match self {
-            AgentIdentity::Admin | AgentIdentity::RustDeskUser { .. } => devices.iter().collect(),
+            AgentIdentity::Admin | AgentIdentity::RustDeskUser { is_admin: true, .. } => devices.iter().collect(),
+            AgentIdentity::RustDeskUser { is_admin: false, .. } => Vec::new(),
             AgentIdentity::Agent(p) => devices.iter().filter(|d| p.matches_device(&d.name)).collect(),
         }
     }
@@ -475,7 +476,7 @@ pub async fn check_approval_webhook(
 pub(crate) fn normalize_key_token(s: &str) -> String {
     match s.trim().to_ascii_lowercase().as_str() {
         "control" | "lctrl" | "lcontrol" | "rctrl" | "rcontrol" => "ctrl".into(),
-        "menu" | "lalt" | "ralt" | "opt" | "option" | "roption" => "alt".into(),
+        "menu" | "lalt" | "ralt" | "opt" | "option" | "loption" | "roption" => "alt".into(),
         "lshift" | "rshift" => "shift".into(),
         "super" | "cmd" | "command" | "win" | "lwin" | "lmeta" | "lcommand" | "rwin" | "rmeta" | "rcommand" => "meta".into(),
         "del" => "delete".into(),

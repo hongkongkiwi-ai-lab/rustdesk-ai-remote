@@ -60,20 +60,30 @@ async fn self_update_verifies_sha256_and_atomically_replaces_binaries() {
         }));
     let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
 
+    let run_with_retry = |args: &[&str]| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::process::Command::new(&bin_copy).args(args).output() {
+                Ok(out) => return out,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("run copied binary: {e}"),
+            }
+        }
+    };
+
     // 1. --self-update-check reports available update without modifying the binary.
-    let out = std::process::Command::new(&bin_copy)
-        .args(["--self-update", "--self-update-check", "--update-url", &format!("http://{addr}")])
-        .output()
-        .unwrap();
+    let out = run_with_retry(&["--self-update", "--self-update-check", "--update-url", &format!("http://{addr}")]);
     assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Update available:") && stdout.contains("9.9.9"), "{stdout}");
 
     // 2. Full --self-update downloads, verifies SHA-256, and atomically replaces binaries.
-    let out = std::process::Command::new(&bin_copy)
-        .args(["--self-update", "--update-url", &format!("http://{addr}")])
-        .output()
-        .unwrap();
+    let out = run_with_retry(&["--self-update", "--update-url", &format!("http://{addr}")]);
     assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&format!("Verified SHA-256: {sha}")), "{stdout}");

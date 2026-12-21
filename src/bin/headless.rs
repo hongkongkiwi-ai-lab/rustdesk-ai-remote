@@ -113,6 +113,20 @@ fn main() {
         }
         log::info!("[headless] Password source: {}", if password_from_stdin { "stdin" } else if password.is_empty() { "none" } else { "command line" });
 
+        // Spawn dedicated file-transfer worker (opens on-demand ConnType::FILE_TRANSFER streams
+        // using the same peer credentials when file_list/download/upload/mkdir/remove is requested).
+        let file_rx = bridge.take_file_op_requests();
+        {
+            let ft_id = id.clone();
+            let ft_key = key.clone();
+            let ft_token = token.clone();
+            let ft_password = password.clone();
+            let ft_bridge = bridge.clone();
+            tokio::spawn(async move {
+                run_file_transfer_worker(file_rx, ft_id, ft_key, ft_token, ft_password, ft_bridge).await;
+            });
+        }
+
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
         let handler = HeadlessSession::new(id, &password, sender, bridge.clone());
 
@@ -213,6 +227,23 @@ fn main() {
                                             }
                                             Some(message::Union::TestDelay(t)) => {
                                                 handler.handle_test_delay(t, &mut stream).await;
+                                            }
+                                            Some(message::Union::Clipboard(cb)) => {
+                                                if authenticated {
+                                                    if let Some(text) = extract_clipboard_text(&cb) {
+                                                        bridge.set_clipboard_text(text);
+                                                    }
+                                                }
+                                            }
+                                            Some(message::Union::MultiClipboards(mcb)) => {
+                                                if authenticated {
+                                                    for cb in &mcb.clipboards {
+                                                        if let Some(text) = extract_clipboard_text(cb) {
+                                                            bridge.set_clipboard_text(text);
+                                                            break;
+                                                        }
+                                                    }
+                                                }
                                             }
                                             Some(message::Union::Misc(misc)) => {
                                                 if authenticated {
@@ -356,6 +387,274 @@ fn main() {
     });
 
     common::global_clean();
+}
+
+/// Extract UTF-8 text from an incoming RustDesk `Clipboard` protobuf message.
+fn extract_clipboard_text(cb: &Clipboard) -> Option<String> {
+    if cb.format.enum_value() != Ok(ClipboardFormat::Text) {
+        return None;
+    }
+    let bytes: Vec<u8> = if cb.compress {
+        hbb_common::compress::decompress(&cb.content)
+    } else {
+        cb.content.to_vec()
+    };
+    String::from_utf8(bytes).ok()
+}
+
+/// File-transfer worker: handles `FileOpRequest`s over an on-demand `ConnType::FILE_TRANSFER`
+/// RustDesk session (RustDesk peers only process `FileAction` on `FILE_TRANSFER` connections).
+async fn run_file_transfer_worker(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ws_bridge::FileOpRequest>,
+    id: String,
+    key: String,
+    token: String,
+    password: String,
+    bridge: Arc<ws_bridge::WsBridge>,
+) {
+    let mut job_seq: i32 = 1;
+    while let Some(req) = rx.recv().await {
+        job_seq = job_seq.wrapping_add(1).max(1);
+        let resp = execute_file_op(req.op, job_seq, &id, &key, &token, &password, bridge.clone()).await;
+        let _ = req.reply.send(resp);
+    }
+}
+
+async fn execute_file_op(
+    op: ws_bridge::FileOp,
+    job_id: i32,
+    id: &str,
+    key: &str,
+    token: &str,
+    password: &str,
+    bridge: Arc<ws_bridge::WsBridge>,
+) -> serde_json::Value {
+    use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
+    let mut handler = HeadlessSession::new(id, password, sender, bridge);
+    handler.get_lch().write().unwrap().initialize(
+        id.to_owned(),
+        ConnType::FILE_TRANSFER,
+        None,
+        false,
+        None,
+        None,
+        None,
+        "",
+    );
+
+    let mut stream = match Client::start(id, key, token, ConnType::FILE_TRANSFER, handler.clone()).await {
+        Ok(((stream, _, _, _, _), _)) => stream,
+        Err(e) => return serde_json::json!({"type": "error", "message": format!("File transfer connect failed: {e}")}),
+    };
+
+    // Authenticate the FILE_TRANSFER stream.
+    let mut authed = false;
+    let auth_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !authed && tokio::time::Instant::now() < auth_deadline {
+        tokio::select! {
+            res = timeout(5_000, stream.next()) => {
+                match res {
+                    Ok(Some(Ok(bytes))) => {
+                        if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                            match msg_in.union {
+                                Some(message::Union::Hash(hash)) => {
+                                    handler.handle_hash(password, hash, &mut Default::default(), &mut stream).await;
+                                }
+                                Some(message::Union::LoginResponse(lr)) => match lr.union {
+                                    Some(login_response::Union::PeerInfo(_)) => authed = true,
+                                    Some(login_response::Union::Error(e)) => {
+                                        return serde_json::json!({"type": "error", "message": format!("File transfer login failed: {e}")});
+                                    }
+                                    _ => {}
+                                },
+                                Some(message::Union::TestDelay(t)) => {
+                                    handler.handle_test_delay(t, &mut stream).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => return serde_json::json!({"type": "error", "message": "File transfer auth stream closed"}),
+                }
+            }
+            data = receiver.recv() => {
+                if let Some(client::Data::Login((os_user, os_pass, pass, remember))) = data {
+                    handler.handle_login_from_ui(os_user, os_pass, pass, remember, &mut Default::default(), &mut stream).await;
+                }
+            }
+        }
+    }
+    if !authed {
+        return serde_json::json!({"type": "error", "message": "File transfer auth timed out"});
+    }
+
+    // Send the requested FileAction and collect FileResponse.
+    match op {
+        ws_bridge::FileOp::List { path, include_hidden } => {
+            let mut msg = Message::new();
+            let mut fa = FileAction::new();
+            fa.set_read_dir(ReadDir { path: path.clone(), include_hidden, ..Default::default() });
+            msg.set_file_action(fa);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("send failed: {e}")});
+            }
+            while let Ok(Some(Ok(bytes))) = timeout(15_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Dir(fd)) => {
+                                let entries: Vec<serde_json::Value> = fd.entries.iter().map(|e| {
+                                    serde_json::json!({
+                                        "name": e.name,
+                                        "is_dir": e.entry_type.enum_value() == Ok(FileType::Dir),
+                                        "size": e.size,
+                                        "modified_time": e.modified_time,
+                                    })
+                                }).collect();
+                                return serde_json::json!({"type": "file_list", "path": fd.path, "entries": entries});
+                            }
+                            Some(file_response::Union::Error(e)) => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "error", "message": "Timed out waiting for directory listing"})
+        }
+        ws_bridge::FileOp::Download { path, max_bytes } => {
+            // RustDesk protocol: `FileAction::Send` asks the remote peer to send the file to us.
+            let msg = base::fs::new_send(job_id, base::fs::JobType::Generic, path.clone(), 0, true);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("send failed: {e}")});
+            }
+            let mut data: Vec<u8> = Vec::new();
+            while let Ok(Some(Ok(bytes))) = timeout(20_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Block(b)) if b.id == job_id => {
+                                let chunk: Vec<u8> = if b.compressed {
+                                    hbb_common::compress::decompress(&b.data)
+                                } else {
+                                    b.data.to_vec()
+                                };
+                                if data.len() + chunk.len() > max_bytes {
+                                    return serde_json::json!({"type": "error", "message": format!("File exceeds max_bytes ({max_bytes})")});
+                                }
+                                data.extend_from_slice(&chunk);
+                            }
+                            Some(file_response::Union::Done(d)) if d.id == job_id => {
+                                return serde_json::json!({
+                                    "type": "file_download",
+                                    "path": path,
+                                    "bytes": data.len(),
+                                    "data_base64": STANDARD.encode(&data),
+                                });
+                            }
+                            Some(file_response::Union::Error(e)) if e.id == job_id || e.id == 0 => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "error", "message": "Timed out downloading file"})
+        }
+        ws_bridge::FileOp::Upload { path, data_base64 } => {
+            let raw = match STANDARD.decode(&data_base64) {
+                Ok(b) => b,
+                Err(e) => return serde_json::json!({"type": "error", "message": format!("Invalid base64: {e}")}),
+            };
+            // RustDesk protocol: `FileAction::Receive` announces destination directory + FileEntry,
+            // followed by `FileResponse::Block` chunks and `FileResponse::Done`.
+            let (dest_dir, file_name) = match path.rsplit_once(['/', '\\']) {
+                Some((dir, name)) if !name.is_empty() => (dir.to_string(), name.to_string()),
+                _ => (String::new(), path.clone()),
+            };
+            let entry = FileEntry {
+                entry_type: FileType::File.into(),
+                name: file_name,
+                size: raw.len() as u64,
+                ..Default::default()
+            };
+            let msg = base::fs::new_receive(job_id, dest_dir, 0, vec![entry], raw.len() as u64);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("send failed: {e}")});
+            }
+            // Send data in 128 KiB blocks followed by Done.
+            for chunk in raw.chunks(128 * 1024) {
+                let block = FileTransferBlock {
+                    id: job_id,
+                    file_num: 0,
+                    data: chunk.to_vec().into(),
+                    compressed: false,
+                    ..Default::default()
+                };
+                if let Err(e) = stream.send(&base::fs::new_block(block)).await {
+                    return serde_json::json!({"type": "error", "message": format!("upload block failed: {e}")});
+                }
+            }
+            if let Err(e) = stream.send(&base::fs::new_done(job_id, 0)).await {
+                return serde_json::json!({"type": "error", "message": format!("upload finalize failed: {e}")});
+            }
+            serde_json::json!({"type": "ok", "path": path, "bytes": raw.len()})
+        }
+        ws_bridge::FileOp::Mkdir { path } => {
+            let mut fa = FileAction::new();
+            fa.set_create(FileDirCreate { id: job_id, path: path.clone(), ..Default::default() });
+            let mut msg = Message::new();
+            msg.set_file_action(fa);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("mkdir failed: {e}")});
+            }
+            while let Ok(Some(Ok(bytes))) = timeout(10_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Done(d)) if d.id == job_id => {
+                                return serde_json::json!({"type": "ok", "path": path});
+                            }
+                            Some(file_response::Union::Error(e)) => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "ok", "path": path})
+        }
+        ws_bridge::FileOp::Remove { path } => {
+            let mut fa = FileAction::new();
+            fa.set_remove_file(FileRemoveFile { id: job_id, path: path.clone(), file_num: 0, ..Default::default() });
+            let mut msg = Message::new();
+            msg.set_file_action(fa);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("remove failed: {e}")});
+            }
+            while let Ok(Some(Ok(bytes))) = timeout(10_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Done(d)) if d.id == job_id => {
+                                return serde_json::json!({"type": "ok", "path": path});
+                            }
+                            Some(file_response::Union::Error(e)) => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "ok", "path": path})
+        }
+    }
 }
 
 /// Upper bound for a password read from stdin, far above any real one.
@@ -908,7 +1207,18 @@ async fn handle_command(
                 }
             }
         }
-        // ScreenSize, PeerInfo, Status and Screenshot are handled by ws_bridge directly
+        ws_bridge::WsCommand::ClipboardSet { text } => {
+            bridge.set_clipboard_text(text.clone());
+            let mut msg = Message::new();
+            msg.set_clipboard(Clipboard {
+                content: text.into_bytes().into(),
+                format: ClipboardFormat::Text.into(),
+                compress: false,
+                ..Default::default()
+            });
+            handler.send(client::Data::Message(msg));
+        }
+        // ScreenSize, PeerInfo, Status, Screenshot, ClipboardGet, and File* are handled by ws_bridge
         _ => {}
     }
 }

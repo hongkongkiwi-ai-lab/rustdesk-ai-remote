@@ -25,12 +25,13 @@ Two pieces, both Rust:
 
 ```
 AI agent / script
-   │  MCP (stdio)  or  HTTP + bearer token (127.0.0.1)
+   │  MCP (stdio or Streamable HTTP /mcp)  or  HTTP REST + bearer/agent token
    ▼
-rd-mcp  ── session manager: one child process per session, lease, device store
+rd-mcp  ── session manager: per-agent ACLs, auto-reconnect, image compression,
+   │       QA session recording, lease, encrypted device store
    │  WebSocket JSON on 127.0.0.1:<port>
    ▼
-headless-client  ── a modified RustDesk 1.5.5 client: no window, frames go to the agent
+headless-client  ── a modified RustDesk 1.5.5 client: no window, frames/clipboard/files
    │  RustDesk protocol (E2E encrypted)
    ▼
 target machine (the normal RustDesk install; Windows, Linux, Android, ...)
@@ -70,7 +71,45 @@ The password is sealed with XChaCha20-Poly1305 and never appears in argv, logs o
 ~/.local/opt/rd-mcp/rd-mcp --mcp                    # MCP server on stdio
 ```
 
-Tools: `connect`, `list_sessions`, `session_status`, `screenshot`, `input`, `close_session`, `kill_all`.
+Tools: `connect`, `list_sessions`, `session_status`, `screenshot`, `input`, `close_session`,
+`kill_all`, `reconnect`, `clipboard`, `file_transfer`, `recording`, `list_devices`.
+
+### 4. Streamable HTTP MCP, Docker, and Apple Containers
+
+Run both the REST API and Streamable HTTP MCP (`/mcp`) on one listener:
+
+```bash
+export RDAI_TOKEN="$(openssl rand -hex 32)"
+./rd-mcp --http --mcp-http --listen 127.0.0.1:8090
+./rd-mcp --mcp-config --mcp-http --listen 127.0.0.1:8090   # client JSON snippet
+```
+
+**Docker (multi-arch `linux/amd64` + `linux/arm64`):**
+
+```bash
+# Build locally or pull ghcr.io/hongkongkiwi-ai-lab/rustdesk-ai-remote:latest
+docker build -f Containerfile -t rd-mcp:latest .
+RDAI_TOKEN="$(openssl rand -hex 32)" docker compose -f docker/docker-compose.yml up -d
+```
+
+**Apple Containers (macOS 26+ Apple Silicon, native `linux/arm64`):**
+
+```bash
+./docker/apple-container.sh build              # or: --prebuilt dist/linux-arm64
+RDAI_TOKEN="$(openssl rand -hex 32)" ./docker/apple-container.sh start --config docker/rd-mcp.example.toml
+./docker/apple-container.sh devices            # manage encrypted device store inside container
+./docker/apple-container.sh status
+```
+
+### Enhancements in this fork
+
+- **Streamable HTTP MCP (`--mcp-http`)**: Native `rmcp` Streamable HTTP transport at `/mcp` (combinable with `--http` REST API) plus unauthenticated `/healthz` for container orchestrators.
+- **Multi-arch OCI containers (Docker & Apple Containers)**: [`Containerfile`](Containerfile), [`docker/Dockerfile.prebuilt`](docker/Dockerfile.prebuilt), [`docker/docker-compose.yml`](docker/docker-compose.yml), [`docker/apple-container.sh`](docker/apple-container.sh), and GitHub Actions workflow [`.github/workflows/rd-mcp-release.yml`](.github/workflows/rd-mcp-release.yml) publishing `linux/amd64` + `linux/arm64` precompiled tarballs and GHCR images.
+- **Per-agent device permissions (`[[agents]]`)**: Per-agent bearer tokens (`token_env` or `token_sha256`, or `--mcp --agent <name>` on stdio), glob device allowlists (`win-qa-*`), read-only mode (`allow_input = false`), capability gates (`allow_ad_hoc`, `allow_clipboard`, `allow_file_transfer`, `allow_kill_all`), session ownership isolation, `max_sessions` quotas, and `list_devices`. See [`docker/rd-mcp.example.toml`](docker/rd-mcp.example.toml).
+- **Automatic reconnection with state verification**: `--auto-reconnect` (or per-session `auto_reconnect: true`) respawns a fresh client with exponential backoff, verifies target identity and detects screen/platform changes (`reconnect_count`, `verified_at`, `state_changed_on_reconnect`), never replaying in-flight commands; plus on-demand `reconnect` tool / `POST /sessions/{id}/reconnect`.
+- **Screenshot resizing, cropping & compression**: `max_width`, `max_height`, `format` (`jpeg` | `png` | `webp`), `quality` (`1..=100`), `crop` (`{x, y, width, height}`), `grayscale`, and gateway-wide defaults (`--screenshot-max-width`, `--screenshot-quality`).
+- **Clipboard & file transfer**: `clipboard` (`get`/`set`) and `file_transfer` (`list`/`download`/`upload`/`mkdir`/`remove`, enforced against `--max-file-transfer-bytes`) in both `rd-mcp` and `headless-client`.
+- **Session recording for QA evidence**: `recording` (`start`/`stop`/`status`), `record: true`, or `--record-all` writes `manifest.json`, `events.jsonl` (redacting typed text and clipboard contents), saved `frames/`, a self-contained dark-mode `report.html` timeline, and optional `session.mp4` (`--record-video`).
 
 Or use the HTTP API:
 

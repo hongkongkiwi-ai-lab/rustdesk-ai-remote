@@ -1,7 +1,7 @@
 # RustDesk AI Remote (`rd-mcp`)
 
 [![CI & Release](https://github.com/hongkongkiwi-ai-lab/rustdesk-ai-remote/actions/workflows/rd-mcp-release.yml/badge.svg)](https://github.com/hongkongkiwi-ai-lab/rustdesk-ai-remote/actions/workflows/rd-mcp-release.yml)
-[![Homebrew Tap](https://img.shields.io/badge/homebrew-hongkongkiwi--ai--lab%2Frustdesk--ai--remote-orange)](https://github.com/hongkongkiwi-ai-lab/homebrew-rustdesk-ai-remote)
+[![Homebrew Tap](https://img.shields.io/badge/homebrew-hongkongkiwi--ai--lab%2Ftap-orange)](https://github.com/hongkongkiwi-ai-lab/homebrew-tap)
 [![Container](https://img.shields.io/badge/OCI-Docker%20%7C%20Apple%20Containers-blue)](Containerfile)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-green.svg)](LICENSE)
 
@@ -49,14 +49,14 @@ Target Machine (stock RustDesk install — Windows, Linux, macOS, Android)
 ### Option 1: Homebrew (macOS & Linux)
 
 ```bash
-brew tap hongkongkiwi-ai-lab/rustdesk-ai-remote
+brew tap hongkongkiwi-ai-lab/tap
 brew install rd-mcp
 ```
 
 Or build the latest `main` branch:
 
 ```bash
-brew install --HEAD hongkongkiwi-ai-lab/rustdesk-ai-remote/rd-mcp
+brew install --HEAD hongkongkiwi-ai-lab/tap/rd-mcp
 ```
 
 > **Note on macOS:** `rd-mcp` and `rd-mcp-devices` run natively on macOS. Because `headless-client` targets Linux, run the full stack inside an **Apple Container** or **Docker** on macOS (see Options 2 & 3 below).
@@ -319,7 +319,7 @@ git push origin main v0.2.0
 Tagging `v0.2.0` automatically:
 1. Builds precompiled tarballs for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`) with `SHA256SUMS`.
 2. Publishes the GitHub Release and multi-arch GHCR container (`linux/amd64` + `linux/arm64`).
-3. Updates [`hongkongkiwi-ai-lab/homebrew-rustdesk-ai-remote`](https://github.com/hongkongkiwi-ai-lab/homebrew-rustdesk-ai-remote) immediately via `repository_dispatch` (add a fine-grained PAT with `contents: write` on the tap repo as secret `HOMEBREW_TAP_TOKEN` for instant updates; otherwise the tap's 6-hour scheduled workflow picks up the release automatically with zero extra secrets).
+3. Updates [`hongkongkiwi-ai-lab/homebrew-tap`](https://github.com/hongkongkiwi-ai-lab/homebrew-tap) immediately via `repository_dispatch` (add a fine-grained PAT with `contents: write` on the tap repo as secret `HOMEBREW_TAP_TOKEN` for instant updates; otherwise the tap's daily scheduled workflow picks up the release automatically with zero extra secrets).
 
 ---
 

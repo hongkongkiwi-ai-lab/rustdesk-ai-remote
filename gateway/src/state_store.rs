@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,9 @@ pub struct PersistedSession {
 pub struct SessionStateStore {
     path: Option<PathBuf>,
     entries: Mutex<HashMap<u16, PersistedSession>>,
+    /// Serializes disk flushes outside `entries` so `entries` is never held across
+    /// blocking filesystem I/O and concurrent flushes cannot overwrite newer state.
+    flush_lock: Mutex<()>,
 }
 
 impl SessionStateStore {
@@ -53,40 +56,99 @@ impl SessionStateStore {
         Self {
             path,
             entries: Mutex::new(map),
+            flush_lock: Mutex::new(()),
         }
     }
 
     pub fn upsert(&self, entry: PersistedSession) {
-        let mut guard = self.entries.lock().unwrap();
-        guard.insert(entry.ws_port, entry);
-        self.flush(&guard);
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(entry.ws_port, entry);
+        }
+        self.flush_serialized();
+    }
+
+    /// Async variant of [`Self::upsert`] that offloads synchronous disk I/O off Tokio worker threads.
+    pub async fn upsert_async(self: &Arc<Self>, entry: PersistedSession) {
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(entry.ws_port, entry);
+        }
+        self.flush_async().await;
     }
 
     pub fn remove_port(&self, ws_port: u16) {
-        let mut guard = self.entries.lock().unwrap();
-        if guard.remove(&ws_port).is_some() {
-            self.flush(&guard);
+        let removed = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&ws_port).is_some()
+        };
+        if removed {
+            self.flush_serialized();
+        }
+    }
+
+    /// Async variant of [`Self::remove_port`] that offloads synchronous disk I/O off Tokio worker threads.
+    pub async fn remove_port_async(self: &Arc<Self>, ws_port: u16) {
+        let removed = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&ws_port).is_some()
+        };
+        if removed {
+            self.flush_async().await;
         }
     }
 
     pub fn get_port(&self, ws_port: u16) -> Option<PersistedSession> {
-        self.entries.lock().unwrap().get(&ws_port).cloned()
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ws_port)
+            .cloned()
     }
 
     /// Prune stale entries for ports that were not re-adopted at startup.
     pub fn retain_ports(&self, active_ports: &[u16]) {
-        let mut guard = self.entries.lock().unwrap();
-        let before = guard.len();
-        guard.retain(|p, _| active_ports.contains(p));
-        if guard.len() != before {
-            self.flush(&guard);
+        let changed = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.len();
+            guard.retain(|p, _| active_ports.contains(p));
+            guard.len() != before
+        };
+        if changed {
+            self.flush_serialized();
         }
     }
 
-    fn flush(&self, map: &HashMap<u16, PersistedSession>) {
+    /// Async variant of [`Self::retain_ports`] that offloads synchronous disk I/O off Tokio worker threads.
+    pub async fn retain_ports_async(self: &Arc<Self>, active_ports: &[u16]) {
+        let changed = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.len();
+            guard.retain(|p, _| active_ports.contains(p));
+            guard.len() != before
+        };
+        if changed {
+            self.flush_async().await;
+        }
+    }
+
+    async fn flush_async(self: &Arc<Self>) {
+        if self.path.is_none() {
+            return;
+        }
+        let store = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || store.flush_serialized()).await;
+    }
+
+    fn flush_serialized(&self) {
         use std::io::Write;
         let Some(path) = self.path.as_ref() else {
             return;
+        };
+        let _io_guard = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let items: Vec<PersistedSession> = {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
         };
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -98,7 +160,6 @@ impl SessionStateStore {
                 }
             }
         }
-        let items: Vec<&PersistedSession> = map.values().collect();
         if let Ok(text) = serde_json::to_string_pretty(&items) {
             let tmp = tmp_path(path);
             let data = format!("{text}\n");
@@ -163,6 +224,38 @@ mod tests {
         assert!(got.auto_reconnect);
         reloaded.remove_port(18085);
         assert!(SessionStateStore::load(Some(path.clone())).get_port(18085).is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn recovers_from_poisoned_mutex_and_flushes_async() {
+        let path = std::env::temp_dir().join(format!("rd-mcp-state-poison-{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let store = Arc::new(SessionStateStore::load(Some(path.clone())));
+        let poison_store = Arc::clone(&store);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_store.entries.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(store.entries.is_poisoned());
+
+        store
+            .upsert_async(PersistedSession {
+                ws_port: 18099,
+                target_id: "987654321".into(),
+                server: "hbbs.example.com:21116".into(),
+                device: None,
+                owner_agent: None,
+                created_ms: 1_700_000_000_001,
+                auto_reconnect: false,
+                max_reconnect_attempts: 3,
+            })
+            .await;
+        assert_eq!(store.get_port(18099).unwrap().target_id, "987654321");
+        assert_eq!(SessionStateStore::load(Some(path.clone())).get_port(18099).unwrap().target_id, "987654321");
+        store.remove_port_async(18099).await;
+        assert!(SessionStateStore::load(Some(path.clone())).get_port(18099).is_none());
         let _ = fs::remove_file(&path);
     }
 }

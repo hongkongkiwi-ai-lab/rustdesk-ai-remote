@@ -350,7 +350,7 @@ impl InputRateLimiter {
         };
         let key = actor.agent_name().unwrap_or("admin");
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
-        let mut map = self.windows.lock().unwrap();
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         let q = map.entry(key.to_string()).or_default();
         while q.front().is_some_and(|&t| t < cutoff) {
             q.pop_front();
@@ -825,5 +825,43 @@ mod tests {
         };
         assert!(PolicyRegistry::build("m", &[base("a", None), base("a", None)]).is_err());
         assert!(PolicyRegistry::build("m", &[base("a", Some("short"))]).is_err());
+    }
+
+    #[test]
+    fn rate_limiter_recovers_from_poisoned_mutex() {
+        let rl = Arc::new(InputRateLimiter::default());
+        let poison_rl = Arc::clone(&rl);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_rl.windows.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(rl.windows.is_poisoned());
+
+        let reg = PolicyRegistry::build(
+            "master",
+            &[AgentConfig {
+                name: "bot".into(),
+                token_env: None,
+                token_sha256: None,
+                devices: vec![],
+                allow_ad_hoc: false,
+                allow_input: true,
+                allow_clipboard: true,
+                allow_file_transfer: false,
+                allow_terminal: false,
+                allow_system_actions: false,
+                allow_kill_all: false,
+                max_sessions: None,
+                max_inputs_per_minute: Some(1),
+                blocked_hotkeys: vec![],
+                approval_webhook: None,
+            }],
+        )
+        .unwrap();
+        let bot = reg.by_name("bot").unwrap();
+        let now = Instant::now();
+        assert!(rl.check(&bot, now).is_ok());
+        assert!(rl.check(&bot, now).is_err());
     }
 }

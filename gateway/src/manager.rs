@@ -747,16 +747,18 @@ impl Manager {
             tx: tx.clone(),
         });
         self.sessions.lock().await.insert(id.clone(), session.clone());
-        self.state_store.upsert(PersistedSession {
-            ws_port,
-            target_id: target_id.clone(),
-            server: server.clone().unwrap_or_default(),
-            device: device_name,
-            owner_agent: owner_agent.clone(),
-            created_ms,
-            auto_reconnect,
-            max_reconnect_attempts,
-        });
+        self.state_store
+            .upsert_async(PersistedSession {
+                ws_port,
+                target_id: target_id.clone(),
+                server: server.clone().unwrap_or_default(),
+                device: device_name,
+                owner_agent: owner_agent.clone(),
+                created_ms,
+                auto_reconnect,
+                max_reconnect_attempts,
+            })
+            .await;
         if record_now && record_interval_ms > 0 {
             spawn_timelapse_task(session, Duration::from_millis(record_interval_ms));
         }
@@ -1042,7 +1044,7 @@ impl Manager {
                 adopted_ports.push(port);
             }
         }
-        self.state_store.retain_ports(&adopted_ports);
+        self.state_store.retain_ports_async(&adopted_ports).await;
         adopted_ports.len()
     }
 
@@ -2830,7 +2832,7 @@ impl Manager {
             }
         };
         let view = {
-            let mut guard = s.recorder.lock().unwrap();
+            let mut guard = s.recorder.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = guard.as_ref() {
                 if rec.is_active() {
                     return Ok(rec.view());
@@ -2854,7 +2856,7 @@ impl Manager {
     pub async fn stop_recording_for(&self, id: &str, actor: &AgentIdentity, reason: &str) -> Result<Value, ApiError> {
         let s = self.get_for(id, actor).await?;
         let (mut view, export_paths) = {
-            let mut guard = s.recorder.lock().unwrap();
+            let mut guard = s.recorder.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = guard.as_mut() else {
                 return Err(ApiError::bad_request("no recording exists for this session"));
             };
@@ -2871,7 +2873,7 @@ impl Manager {
             .and_then(Result::ok)
             .flatten();
             if let Some(mp4) = exported {
-                let mut guard = s.recorder.lock().unwrap();
+                let mut guard = s.recorder.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rec) = guard.as_mut() {
                     rec.set_video_path(mp4);
                     view = rec.view();
@@ -2885,7 +2887,7 @@ impl Manager {
     /// Return current QA recording status for a session.
     pub async fn recording_status_for(&self, id: &str, actor: &AgentIdentity) -> Result<Value, ApiError> {
         let s = self.get_for(id, actor).await?;
-        let guard = s.recorder.lock().unwrap();
+        let guard = s.recorder.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard
             .as_ref()
             .map(SessionRecorder::view)
@@ -2981,7 +2983,7 @@ impl Manager {
         // Finalize any active QA recording so `report.html` is always written cleanly,
         // running optional `ffmpeg` MP4 export off the async worker thread and without holding the mutex.
         let (mut rec_view, export_paths) = {
-            let mut guard = session.recorder.lock().unwrap();
+            let mut guard = session.recorder.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = guard.as_mut() {
                 let paths = if rec.is_active() {
                     rec.stop_metadata(reason)
@@ -3003,14 +3005,16 @@ impl Manager {
             .and_then(Result::ok)
             .flatten();
             if let Some(mp4) = exported {
-                let mut guard = session.recorder.lock().unwrap();
+                let mut guard = session.recorder.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rec) = guard.as_mut() {
                     rec.set_video_path(mp4);
                     rec_view = Some(rec.view());
                 }
             }
         }
-        self.state_store.remove_port(session.ws_port.load(Ordering::Relaxed));
+        self.state_store
+            .remove_port_async(session.ws_port.load(Ordering::Relaxed))
+            .await;
         self.telemetry.sessions_closed.fetch_add(1, Ordering::Relaxed);
         let (sid, owner) = {
             let info = session.info.lock().await;
@@ -3834,10 +3838,10 @@ async fn perform_single_reconnect(
     *ws_port = new_port;
     ws_port_cell.store(new_port, Ordering::Relaxed);
     info.lock().await.pid = new_pid;
-    spec.state_store.remove_port(old_port);
-    {
+    spec.state_store.remove_port_async(old_port).await;
+    let persisted = {
         let i = info.lock().await;
-        spec.state_store.upsert(PersistedSession {
+        PersistedSession {
             ws_port: new_port,
             target_id: i.target_id.clone(),
             server: i.server.clone(),
@@ -3846,8 +3850,9 @@ async fn perform_single_reconnect(
             created_ms: i.created_ms,
             auto_reconnect: i.auto_reconnect,
             max_reconnect_attempts: i.max_reconnect_attempts,
-        });
-    }
+        }
+    };
+    spec.state_store.upsert_async(persisted).await;
 
     let deadline = tokio::time::Instant::now() + RECONNECT_VERIFY_TIMEOUT;
     let err_cleanup = |owned: &mut Owned, ws: &mut Option<Ws>| {

@@ -12,6 +12,7 @@ use hyper_util::server::conn::auto::Builder;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 use tower::Service;
 
 #[allow(deprecated)]
@@ -46,16 +47,32 @@ pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccept
 
 const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const TLS_MAX_CONCURRENT_CONNS: usize = 256;
+const TLS_SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub async fn serve_tls(listener: TcpListener, app: Router, acceptor: TlsAcceptor) -> Result<(), String> {
+    serve_tls_with_shutdown(listener, app, acceptor, CancellationToken::new()).await
+}
+
+pub async fn serve_tls_with_shutdown(
+    listener: TcpListener,
+    app: Router,
+    acceptor: TlsAcceptor,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(TLS_MAX_CONCURRENT_CONNS));
     loop {
-        let (stream, _peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::warn!(error = %e, "TLS accept error; retrying");
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
+        let (stream, _peer) = tokio::select! {
+            _ = shutdown.cancelled() => {
+                tracing::info!("TLS listener shutting down");
+                break;
+            }
+            res = listener.accept() => match res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!(error = %e, "TLS accept error; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
             }
         };
         let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
@@ -65,17 +82,21 @@ pub async fn serve_tls(listener: TcpListener, app: Router, acceptor: TlsAcceptor
         };
         let acceptor = acceptor.clone();
         let service = app.clone();
+        let conn_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    tracing::debug!(error = %e, "TLS handshake failed");
-                    return;
-                }
-                Err(_) => {
-                    tracing::debug!("TLS handshake timed out");
-                    return;
+            let tls_stream = tokio::select! {
+                _ = conn_shutdown.cancelled() => return,
+                res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "TLS handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("TLS handshake timed out");
+                        return;
+                    }
                 }
             };
             let io = TokioIo::new(tls_stream);
@@ -93,12 +114,25 @@ pub async fn serve_tls(listener: TcpListener, app: Router, acceptor: TlsAcceptor
                 .timer(TokioTimer::new())
                 .keep_alive_interval(std::time::Duration::from_secs(30))
                 .keep_alive_timeout(std::time::Duration::from_secs(15));
-            if let Err(e) = builder
-                .serve_connection_with_upgrades(io, hyper_svc)
-                .await
-            {
-                tracing::debug!(error = %e, "TLS connection closed");
+            let conn = builder.serve_connection_with_upgrades(io, hyper_svc);
+            tokio::pin!(conn);
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(e) = res {
+                        tracing::debug!(error = %e, "TLS connection closed");
+                    }
+                }
+                _ = conn_shutdown.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(TLS_SHUTDOWN_DRAIN_TIMEOUT, conn.as_mut()).await;
+                }
             }
         });
     }
+    let _ = tokio::time::timeout(
+        TLS_SHUTDOWN_DRAIN_TIMEOUT,
+        conn_limit.acquire_many(TLS_MAX_CONCURRENT_CONNS as u32),
+    )
+    .await;
+    Ok(())
 }

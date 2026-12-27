@@ -15,6 +15,7 @@ use rmcp::{tool, tool_handler, tool_router};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
 use crate::http::{INPUT_TIMEOUT, SCREENSHOT_TIMEOUT};
@@ -452,11 +453,29 @@ impl Gateway {
     }
 
     pub async fn run(self) -> Result<(), String> {
+        self.run_with_shutdown(CancellationToken::new()).await
+    }
+
+    pub async fn run_with_shutdown(self, shutdown: CancellationToken) -> Result<(), String> {
         let manager = self.manager.clone();
         let service = serve_server(self, stdio()).await.map_err(|e| format!("MCP server: {e}"))?;
-        let reason = service.waiting().await.map_err(|e| format!("MCP server task: {e}"))?;
-        tracing::info!(?reason, "MCP client went away: ending all sessions");
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, manager.close_all("MCP client disconnected"))
+        let cancel_token = service.cancellation_token();
+        let wait_fut = service.waiting();
+        tokio::pin!(wait_fut);
+        let close_reason = tokio::select! {
+            res = &mut wait_fut => {
+                let reason = res.map_err(|e| format!("MCP server task: {e}"))?;
+                tracing::info!(?reason, "MCP client went away: ending all sessions");
+                "MCP client disconnected"
+            }
+            _ = shutdown.cancelled() => {
+                tracing::info!("MCP stdio server received shutdown signal: ending all sessions");
+                cancel_token.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_fut).await;
+                "server shutdown"
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, manager.close_all(close_reason))
             .await
             .is_err()
         {
@@ -472,6 +491,17 @@ impl Gateway {
         manager: Arc<Manager>,
         default_actor: AgentIdentity,
         path: &std::path::Path,
+    ) -> Result<(), String> {
+        Self::serve_unix_socket_with_shutdown(manager, default_actor, path, CancellationToken::new()).await
+    }
+
+    /// Serve MCP JSON-RPC over a `0600` local Unix domain socket until `shutdown` is cancelled.
+    #[cfg(unix)]
+    pub async fn serve_unix_socket_with_shutdown(
+        manager: Arc<Manager>,
+        default_actor: AgentIdentity,
+        path: &std::path::Path,
+        shutdown: CancellationToken,
     ) -> Result<(), String> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
@@ -534,28 +564,48 @@ impl Gateway {
         tracing::info!(socket = %path.display(), "MCP Unix domain socket listening");
 
         // Cap concurrent Unix socket peers so a runaway client cannot exhaust file descriptors.
-        let peer_limit = Arc::new(tokio::sync::Semaphore::new(32));
+        const UNIX_PEER_CAP: usize = 32;
+        let peer_limit = Arc::new(tokio::sync::Semaphore::new(UNIX_PEER_CAP));
 
         loop {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| format!("Unix socket accept failed: {e}"))?;
+            let (stream, _) = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!(socket = %path.display(), "MCP Unix domain socket shutting down");
+                    break;
+                }
+                res = listener.accept() => {
+                    res.map_err(|e| format!("Unix socket accept failed: {e}"))?
+                }
+            };
             let Ok(permit) = peer_limit.clone().try_acquire_owned() else {
-                tracing::warn!("MCP Unix socket peer cap (32) reached; dropping connection");
+                tracing::warn!("MCP Unix socket peer cap ({UNIX_PEER_CAP}) reached; dropping connection");
                 drop(stream);
                 continue;
             };
             let mgr = manager.clone();
             let default_actor = default_actor.clone();
+            let peer_shutdown = shutdown.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                match authenticate_unix_peer(stream, &mgr, default_actor).await {
+                let auth_res = tokio::select! {
+                    _ = peer_shutdown.cancelled() => return,
+                    res = authenticate_unix_peer(stream, &mgr, default_actor) => res,
+                };
+                match auth_res {
                     Ok((stream, actor)) => {
                         let gw = Gateway::with_actor(mgr, actor);
                         match serve_server(gw, stream).await {
                             Ok(service) => {
-                                let _ = service.waiting().await;
+                                let ct = service.cancellation_token();
+                                let wait_fut = service.waiting();
+                                tokio::pin!(wait_fut);
+                                tokio::select! {
+                                    _ = &mut wait_fut => {}
+                                    _ = peer_shutdown.cancelled() => {
+                                        ct.cancel();
+                                        let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_fut).await;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "MCP Unix socket client error");
@@ -568,6 +618,13 @@ impl Gateway {
                 }
             });
         }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            peer_limit.acquire_many(UNIX_PEER_CAP as u32),
+        )
+        .await;
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 }
 
@@ -697,13 +754,19 @@ pub async fn relay_stdio_to_unix_socket(path: &std::path::Path) -> Result<(), St
 
 #[tool_router]
 impl Gateway {
-    #[tool(description = "Start a session to a remote target (by named device, RustDesk ID, or direct IP[:port])")]
+    #[tool(
+        description = "Start a session to a remote target (by named device, RustDesk ID, or direct IP[:port])",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn connect(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ConnectArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_connect(a, &actor).await.map(ok))
     }
 
-    #[tool(description = "List every session with its state, lease, reconnect and recording status")]
+    #[tool(
+        description = "List every session with its state, lease, reconnect and recording status",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn list_sessions(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         let actor = self.actor(&ctx);
         let mut v = self.manager.list_for(&actor, Instant::now()).await;
@@ -711,13 +774,19 @@ impl Gateway {
         ok(v)
     }
 
-    #[tool(description = "One session's view: state, screen, displays, last action, reconnect verification and reasons")]
+    #[tool(
+        description = "One session's view: state, screen, displays, last action, reconnect verification and reasons",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn session_status(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_status(&a.id, &actor).await.map(ok))
     }
 
-    #[tool(description = "Search or paginate a session's content-free action history (`query`, `before` seq cursor, `limit`)")]
+    #[tool(
+        description = "Search or paginate a session's content-free action history (`query`, `before` seq cursor, `limit`)",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn session_history(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionHistoryArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(
@@ -728,25 +797,37 @@ impl Gateway {
         )
     }
 
-    #[tool(description = "Capture the current screen as an image with optional resizing, cropping, grayscale, and format/quality compression")]
+    #[tool(
+        description = "Capture the current screen as an image with optional resizing, cropping, grayscale, and format/quality compression",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn screenshot(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_screenshot(a, &actor).await)
     }
 
-    #[tool(description = "Send one input command to a session (optionally capturing a follow-up screenshot via screenshot_after_ms)")]
+    #[tool(
+        description = "Send one input command to a session (optionally capturing a follow-up screenshot via screenshot_after_ms)",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn input(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<InputArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_input(a, &actor).await)
     }
 
-    #[tool(description = "Close one session: release all keys and buttons, finalize any recording, then end it")]
+    #[tool(
+        description = "Close one session: release all keys and buttons, finalize any recording, then end it",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn close_session(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_close(&a.id, &actor).await.map(ok))
     }
 
-    #[tool(description = "Close every session at once")]
+    #[tool(
+        description = "Close every session at once",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn kill_all(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         let actor = self.actor(&ctx);
         let killed = self.manager.close_all_for(&actor, "closed by kill_all").await;
@@ -754,37 +835,55 @@ impl Gateway {
         ok(json!({ "killed": killed }))
     }
 
-    #[tool(description = "Reconnect a session with a fresh client process and verify target identity and screen state")]
+    #[tool(
+        description = "Reconnect a session with a fresh client process and verify target identity and screen state",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn reconnect(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_reconnect(&a.id, &actor).await.map(ok))
     }
 
-    #[tool(description = "Read (`get`) or write (`set`) text or PNG images on the remote machine's clipboard")]
+    #[tool(
+        description = "Read (`get`) or write (`set`) text or PNG images on the remote machine's clipboard",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn clipboard(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ClipboardArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_clipboard(a, &actor).await.map(ok))
     }
 
-    #[tool(description = "Transfer or manage files on the remote machine (`list`, `download`, `upload`, `mkdir`, `remove`)")]
+    #[tool(
+        description = "Transfer or manage files on the remote machine (`list`, `download`, `upload`, `mkdir`, `remove`)",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn file_transfer(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<FileTransferArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_file_transfer(a, &actor).await.map(ok))
     }
 
-    #[tool(description = "Start, stop, or inspect QA evidence recording (audit log, screenshots, optional timelapse, HTML report)")]
+    #[tool(
+        description = "Start, stop, or inspect QA evidence recording (audit log, screenshots, optional timelapse, HTML report)",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
     async fn recording(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<RecordingArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_recording(a, &actor).await.map(ok))
     }
 
-    #[tool(description = "List named devices from the device store and RustDesk Pro address book permitted for this caller")]
+    #[tool(
+        description = "List named devices from the device store and RustDesk Pro address book permitted for this caller",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn list_devices(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.manager.list_devices_for(&actor).await.map(ok))
     }
 
-    #[tool(description = "Switch the active remote monitor (0-based display index) on multi-monitor peers")]
+    #[tool(
+        description = "Switch the active remote monitor (0-based display index) on multi-monitor peers",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn switch_display(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SwitchDisplayArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(
@@ -795,7 +894,10 @@ impl Gateway {
         )
     }
 
-    #[tool(description = "Run shell commands or control an interactive PTY over RustDesk native terminal (`exec`, `open`, `write`, `read`, `close`)")]
+    #[tool(
+        description = "Run shell commands or control an interactive PTY over RustDesk native terminal (`exec`, `open`, `write`, `read`, `close`)",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn terminal(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<TerminalArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         let req = TerminalRequest {
@@ -809,7 +911,10 @@ impl Gateway {
         outcome(self.manager.terminal_for(&a.id, req, &actor, Instant::now()).await.map(ok))
     }
 
-    #[tool(description = "Execute a remote system/power action (`lock_screen`, `ctrl_alt_del`, `restart`, or Wake-on-LAN `wol`)")]
+    #[tool(
+        description = "Execute a remote system/power action (`lock_screen`, `ctrl_alt_del`, `restart`, or Wake-on-LAN `wol`)",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn system_action(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SystemActionArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         let req = SystemActionRequest {
@@ -825,19 +930,28 @@ impl Gateway {
         )
     }
 
-    #[tool(description = "Wait until the remote screen visually changes past min_diff_percent or timeout_s elapses, returning the new screenshot")]
+    #[tool(
+        description = "Wait until the remote screen visually changes past min_diff_percent or timeout_s elapses, returning the new screenshot",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn wait_for_screen_change(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<WaitScreenChangeArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_wait_screen_change(a, &actor).await)
     }
 
-    #[tool(description = "Poll OCR text until the optional [decision_model] judges a natural-language yes/no condition to be true (requires decision_model enabled)")]
+    #[tool(
+        description = "Poll OCR text until the optional [decision_model] judges a natural-language yes/no condition to be true (requires decision_model enabled)",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn wait_for_condition(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<WaitConditionArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_wait_condition(a, &actor).await)
     }
 
-    #[tool(description = "Search the remote screen for UI text via OCR + fuzzy ranking, returning native pixel coordinates")]
+    #[tool(
+        description = "Search the remote screen for UI text via OCR + fuzzy ranking, returning native pixel coordinates",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn find_text(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<FindTextArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         let crop = match a.crop {
@@ -866,13 +980,19 @@ impl Gateway {
         )
     }
 
-    #[tool(description = "Find UI text on the remote screen via OCR + fuzzy ranking and click it directly")]
+    #[tool(
+        description = "Find UI text on the remote screen via OCR + fuzzy ranking and click it directly",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn click_text(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ClickTextArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_click_text(a, &actor).await)
     }
 
-    #[tool(description = "Click a numbered OCR mark (from screenshot ocr_marks=true) or grid cell like 'C4' (from screenshot grid=true)")]
+    #[tool(
+        description = "Click a numbered OCR mark (from screenshot ocr_marks=true) or grid cell like 'C4' (from screenshot grid=true)",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn click_mark(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ClickMarkArgs>) -> CallToolResult {
         let actor = self.actor(&ctx);
         outcome(self.do_click_mark(a, &actor).await)
@@ -1364,5 +1484,33 @@ mod tests {
         assert_eq!(error_text(e), "x; client_login_error=Wrong Password; expired=idle");
         let e = ApiError::not_found("session s9 not found");
         assert_eq!(error_text(e), "session s9 not found");
+    }
+
+    #[test]
+    fn all_tools_declare_complete_annotations() {
+        let router = Gateway::tool_router();
+        let tools = router.list_all();
+        assert_eq!(tools.len(), 21);
+        for tool in &tools {
+            let ann = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("tool `{}` missing annotations", tool.name));
+            assert!(ann.read_only_hint.is_some(), "tool `{}` missing read_only_hint", tool.name);
+            assert!(ann.destructive_hint.is_some(), "tool `{}` missing destructive_hint", tool.name);
+            assert!(ann.idempotent_hint.is_some(), "tool `{}` missing idempotent_hint", tool.name);
+            assert!(ann.open_world_hint.is_some(), "tool `{}` missing open_world_hint", tool.name);
+        }
+        let read_only = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .and_then(|t| t.annotations.as_ref())
+                .and_then(|a| a.read_only_hint)
+        };
+        assert_eq!(read_only("list_devices"), Some(true));
+        assert_eq!(read_only("screenshot"), Some(true));
+        assert_eq!(read_only("terminal"), Some(false));
+        assert_eq!(read_only("system_action"), Some(false));
     }
 }

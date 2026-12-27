@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::error::ApiError;
@@ -57,6 +58,10 @@ pub(crate) const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn router(manager: Arc<Manager>) -> Router {
+    router_with_shutdown(manager, CancellationToken::new())
+}
+
+pub fn router_with_shutdown(manager: Arc<Manager>, shutdown: CancellationToken) -> Router {
     let cfg = manager.config().clone();
     let mut protected = Router::new();
 
@@ -101,17 +106,53 @@ pub fn router(manager: Arc<Manager>) -> Router {
     }
 
     if cfg.serve_mcp_http() {
-        let mut mcp_cfg = StreamableHttpServerConfig::default();
+        let mut mcp_cfg = StreamableHttpServerConfig::default().with_cancellation_token(shutdown);
         let min_body = cfg.max_file_transfer_bytes.saturating_mul(4) / 3 + 1024 * 1024;
         if min_body > mcp_cfg.max_request_body_bytes {
             mcp_cfg.max_request_body_bytes = min_body;
         }
-        if cfg.allowed_hosts.iter().any(|h| h == "*") {
+        let hosts_wildcard = cfg.allowed_hosts.iter().any(|h| h == "*");
+        if hosts_wildcard {
             mcp_cfg = mcp_cfg.disable_allowed_hosts();
         } else if !cfg.allowed_hosts.is_empty() {
             mcp_cfg = mcp_cfg.with_allowed_hosts(cfg.allowed_hosts.clone());
-        } else if !cfg.listen.ip().is_loopback() {
-            mcp_cfg = mcp_cfg.disable_allowed_hosts();
+        }
+        let origins_wildcard = cfg.allowed_origins.iter().any(|o| o == "*")
+            || (cfg.allowed_origins.is_empty() && hosts_wildcard);
+        let loopback_origins = [
+            "http://localhost:*",
+            "https://localhost:*",
+            "http://127.0.0.1:*",
+            "https://127.0.0.1:*",
+            "http://[::1]:*",
+            "https://[::1]:*",
+        ];
+        if origins_wildcard {
+            mcp_cfg = mcp_cfg.disable_allowed_origins();
+        } else if !cfg.allowed_origins.is_empty() {
+            let mut origins: Vec<String> = cfg
+                .allowed_origins
+                .iter()
+                .flat_map(|entry| expand_allowed_origin_for_rmcp(entry))
+                .collect();
+            if cfg.listen.ip().is_loopback() {
+                origins.extend(loopback_origins.iter().map(|s| (*s).to_string()));
+            }
+            mcp_cfg = mcp_cfg.with_allowed_origins(origins);
+        } else if !cfg.allowed_hosts.is_empty() {
+            let mut origins: Vec<String> = cfg
+                .allowed_hosts
+                .iter()
+                .flat_map(|entry| expand_allowed_origin_for_rmcp(entry))
+                .collect();
+            if cfg.listen.ip().is_loopback() {
+                origins.extend(loopback_origins.iter().map(|s| (*s).to_string()));
+            }
+            mcp_cfg = mcp_cfg.with_allowed_origins(origins);
+        } else if cfg.listen.ip().is_loopback() {
+            mcp_cfg = mcp_cfg.with_allowed_origins(loopback_origins);
+        } else {
+            mcp_cfg = mcp_cfg.enforce_origin_validation();
         }
         let mcp_manager = manager.clone();
         let service = StreamableHttpService::new(
@@ -138,26 +179,34 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .layer(middleware::from_fn_with_state(manager, security_headers_and_origin))
 }
 
-/// Attach defensive HTTP headers to every response and reject cross-origin browser requests
-/// targeting loopback REST listeners unless explicitly permitted via `allowed_hosts`.
+/// Attach defensive HTTP headers to every response and enforce `Host` / `Origin`
+/// validation (including on non-loopback binds unless explicitly opted out with `*`).
 async fn security_headers_and_origin(
     State(manager): State<Arc<Manager>>,
     req: Request,
     next: Next,
 ) -> Response {
     let cfg = manager.config();
-    let enforce_hosts = (cfg.listen.ip().is_loopback() || !cfg.allowed_hosts.is_empty())
-        && !cfg.allowed_hosts.iter().any(|h| h == "*");
+    let allow_loopback = cfg.listen.ip().is_loopback();
+    let hosts_wildcard = cfg.allowed_hosts.iter().any(|h| h == "*");
+    let origins_wildcard = cfg.allowed_origins.iter().any(|o| o == "*")
+        || (cfg.allowed_origins.is_empty() && hosts_wildcard);
+    let enforce_hosts = (allow_loopback || !cfg.allowed_hosts.is_empty()) && !hosts_wildcard;
     if enforce_hosts {
-        let allow_loopback = cfg.listen.ip().is_loopback();
         if let Some(host_hdr) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
             if !is_allowed_host(host_hdr, &cfg.allowed_hosts, allow_loopback) {
-                return ApiError::forbidden("disallowed Host header")
-                    .into_response();
+                return ApiError::forbidden("disallowed Host header").into_response();
             }
         }
+    }
+    if !origins_wildcard {
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            if !is_allowed_origin(origin, &cfg.allowed_hosts, allow_loopback) {
+            if !is_allowed_origin_request(
+                origin,
+                &cfg.allowed_origins,
+                &cfg.allowed_hosts,
+                allow_loopback,
+            ) {
                 return ApiError::forbidden("cross-origin browser request rejected")
                     .into_response();
             }
@@ -233,6 +282,134 @@ fn is_allowed_origin(origin: &str, allowed_hosts: &[String], allow_loopback: boo
         })
 }
 
+fn expand_allowed_origin_for_rmcp(entry: &str) -> Vec<String> {
+    let trimmed = entry.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains("://") {
+        return vec![trimmed.to_string()];
+    }
+    let has_port = if trimmed.starts_with('[') {
+        trimmed.contains("]:")
+    } else {
+        trimmed.contains(':')
+    };
+    if has_port {
+        vec![format!("http://{trimmed}"), format!("https://{trimmed}")]
+    } else {
+        vec![format!("http://{trimmed}:*"), format!("https://{trimmed}:*")]
+    }
+}
+
+fn is_allowed_origin_entry(origin_url: &reqwest::Url, entry: &str) -> bool {
+    let trimmed = entry.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("://") {
+        let (candidate, wildcard_port) = match trimmed.strip_suffix(":*") {
+            Some(prefix) => (prefix, true),
+            None => (trimmed, false),
+        };
+        let Ok(allowed_url) = reqwest::Url::parse(candidate) else {
+            return false;
+        };
+        if !matches!(allowed_url.scheme(), "http" | "https") {
+            return false;
+        }
+        if !allowed_url.scheme().eq_ignore_ascii_case(origin_url.scheme()) {
+            return false;
+        }
+        let (Some(o_host), Some(a_host)) = (origin_url.host_str(), allowed_url.host_str()) else {
+            return false;
+        };
+        if !o_host.eq_ignore_ascii_case(a_host) {
+            return false;
+        }
+        if wildcard_port {
+            true
+        } else {
+            origin_url.port_or_known_default() == allowed_url.port_or_known_default()
+        }
+    } else {
+        let Some(host) = origin_url.host_str() else {
+            return false;
+        };
+        let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+        let host_port = origin_url.port().map(|p| format!("{host}:{p}"));
+        trimmed.eq_ignore_ascii_case(host)
+            || trimmed.eq_ignore_ascii_case(host_unbracketed)
+            || host_port
+                .as_deref()
+                .is_some_and(|hp| trimmed.eq_ignore_ascii_case(hp))
+    }
+}
+
+fn is_allowed_origin_request(
+    origin: &str,
+    allowed_origins: &[String],
+    allowed_hosts: &[String],
+    allow_loopback: bool,
+) -> bool {
+    if allowed_origins.is_empty() {
+        return is_allowed_origin(origin, allowed_hosts, allow_loopback);
+    }
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    if let Some(host) = url.host_str() {
+        let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+        if allow_loopback && matches!(host_unbracketed, "localhost" | "127.0.0.1" | "::1") {
+            return true;
+        }
+    }
+    allowed_origins
+        .iter()
+        .any(|entry| is_allowed_origin_entry(&url, entry))
+}
+
+fn extract_bearer_token(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    let (scheme, rest) = trimmed.split_once(|c: char| c.is_ascii_whitespace())?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+pub(crate) fn extract_auth_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    if let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = extract_bearer_token(auth_val) {
+            return Some(tok);
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
 async fn healthz() -> Json<Value> {
     Json(json!({ "status": "ok", "version": crate::VERSION }))
 }
@@ -263,15 +440,11 @@ async fn events_sse(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// Every protected request must carry `Authorization: Bearer <token>` matching either static
-/// `RDAI_TOKEN` / `[[agents]]` or (when configured) `--rustdesk-api-url` `/api/currentUser`.
+/// Every protected request must carry `Authorization: Bearer <token>` (case-insensitive scheme)
+/// or `x-api-key: <token>`, matching either static `RDAI_TOKEN` / `[[agents]]` or (when configured)
+/// `--rustdesk-api-url` `/api/currentUser`.
 async fn auth(State(manager): State<Arc<Manager>>, mut req: Request, next: Next) -> Response {
-    let given = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim);
+    let given = extract_auth_token(req.headers());
     let mut identity = given.and_then(|g| manager.policy().authenticate(g));
     if identity.is_none() {
         if let (Some(tok), Some(api)) = (given.filter(|s| !s.is_empty()), manager.rustdesk_api()) {
@@ -914,5 +1087,123 @@ mod tests {
         assert!(!is_allowed_host("127.0.0.1:8090", &allowed, false));
         assert!(is_allowed_origin("https://gw.example.com", &allowed, false));
         assert!(!is_allowed_origin("https://evil.com", &allowed, false));
+    }
+
+    #[test]
+    fn non_loopback_origin_enforced_unless_explicitly_allowed() {
+        // Empty allowlist on non-loopback rejects all browser origins, including loopback origins.
+        assert!(!is_allowed_origin_request("https://evil.com", &[], &[], false));
+        assert!(!is_allowed_origin_request("http://localhost:3000", &[], &[], false));
+        assert!(!is_allowed_origin_request("http://127.0.0.1:8090", &[], &[], false));
+
+        // Explicit full-origin entry matches scheme + host + port strictly.
+        let origins = vec!["https://app.example.com".to_string(), "http://panel.local:*".to_string()];
+        assert!(is_allowed_origin_request("https://app.example.com", &origins, &[], false));
+        assert!(is_allowed_origin_request("https://app.example.com:443", &origins, &[], false));
+        assert!(!is_allowed_origin_request("http://app.example.com", &origins, &[], false));
+        assert!(!is_allowed_origin_request("https://evil.com", &origins, &[], false));
+        assert!(is_allowed_origin_request("http://panel.local:8080", &origins, &[], false));
+        assert!(!is_allowed_origin_request("https://panel.local:8080", &origins, &[], false));
+
+        // Host-only entries remain supported for backwards compatibility with --allowed-hosts.
+        let hosts = vec!["gw.example.com".to_string()];
+        assert!(is_allowed_origin_request("https://gw.example.com", &[], &hosts, false));
+        assert!(!is_allowed_origin_request("https://evil.com", &[], &hosts, false));
+    }
+
+    #[test]
+    fn extract_auth_token_case_insensitive_bearer_and_api_key() {
+        for header_val in ["Bearer secret-1", "bearer secret-1", "BEARER   secret-1  ", "BeArEr\tsecret-1"] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::AUTHORIZATION, header_val.parse().unwrap());
+            assert_eq!(extract_auth_token(&h), Some("secret-1"), "{header_val}");
+        }
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-api-key", "  key-2  ".parse().unwrap());
+        assert_eq!(extract_auth_token(&h), Some("key-2"));
+
+        // Invalid Authorization scheme does not match as Bearer, falls back to x-api-key if present.
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert_eq!(extract_auth_token(&h), None);
+        h.insert("x-api-key", "fallback-key".parse().unwrap());
+        assert_eq!(extract_auth_token(&h), Some("fallback-key"));
+    }
+
+    #[tokio::test]
+    async fn non_loopback_router_enforces_origin_and_accepts_ergonomic_auth() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use clap::Parser;
+        use tower::ServiceExt;
+
+        let cfg = crate::config::Config::parse_from([
+            "rd-mcp",
+            "--http",
+            "--listen",
+            "0.0.0.0:8090",
+            "--token",
+            "test-secret",
+            "--mcp-http",
+        ]);
+        let manager = Arc::new(Manager::new(cfg).unwrap());
+        let app = router(manager);
+
+        // Non-loopback with no allowlist rejects cross-origin browser requests with 403.
+        let req = Request::builder()
+            .uri("/sessions")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::AUTHORIZATION, "bearer test-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Requests without Origin succeed with lowercase `bearer` prefix.
+        let req = Request::builder()
+            .uri("/sessions")
+            .header(header::AUTHORIZATION, "bearer test-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Requests without Origin succeed with `x-api-key`.
+        let req = Request::builder()
+            .uri("/sessions")
+            .header("x-api-key", "test-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Explicit --allowed-origins allows only listed origins on non-loopback.
+        let cfg2 = crate::config::Config::parse_from([
+            "rd-mcp",
+            "--http",
+            "--listen",
+            "0.0.0.0:8090",
+            "--token",
+            "test-secret",
+            "--allowed-origins",
+            "https://trusted.example",
+        ]);
+        let app2 = router(Arc::new(Manager::new(cfg2).unwrap()));
+
+        let ok_req = Request::builder()
+            .uri("/sessions")
+            .header(header::ORIGIN, "https://trusted.example")
+            .header("x-api-key", "test-secret")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app2.clone().oneshot(ok_req).await.unwrap().status(), StatusCode::OK);
+
+        let bad_req = Request::builder()
+            .uri("/sessions")
+            .header(header::ORIGIN, "https://evil.example")
+            .header("x-api-key", "test-secret")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app2.oneshot(bad_req).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 }

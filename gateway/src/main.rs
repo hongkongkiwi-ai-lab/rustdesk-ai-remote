@@ -1,6 +1,8 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use rd_mcp::{cli, config::Config, http, manager::Manager, mcp, policy::AgentIdentity, tls};
+use tokio_util::sync::CancellationToken;
 
 fn main() {
     let cfg = Config::load().unwrap_or_else(|e| {
@@ -161,6 +163,52 @@ fn main() {
     }
 }
 
+const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => "SIGINT",
+                    _ = sigterm.recv() => "SIGTERM",
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to install SIGTERM handler; falling back to SIGINT");
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+async fn close_all_on_shutdown(manager: &Manager) {
+    match tokio::time::timeout(
+        SHUTDOWN_CLOSE_TIMEOUT,
+        manager.close_all_for(&AgentIdentity::Admin, "server shutdown"),
+    )
+    .await
+    {
+        Ok(closed) => {
+            tracing::info!(closed, "shutdown cleanup finalized all sessions");
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_s = SHUTDOWN_CLOSE_TIMEOUT.as_secs(),
+                "timed out waiting for sessions to close during shutdown"
+            );
+        }
+    }
+}
+
 async fn run(cfg: Config) -> Result<(), String> {
     let mcp_mode = cfg.is_mcp();
     let stdio_agent = cfg.agent.clone();
@@ -206,13 +254,31 @@ async fn run(cfg: Config) -> Result<(), String> {
             .ok_or_else(|| format!("--agent '{name}' not found in [[agents]]"))?,
         None => AgentIdentity::Admin,
     };
+
+    let shutdown = CancellationToken::new();
+    {
+        let token = shutdown.clone();
+        tokio::spawn(async move {
+            let sig = wait_for_shutdown_signal().await;
+            tracing::info!(signal = sig, "shutdown signal received; starting graceful shutdown");
+            token.cancel();
+        });
+    }
+
     if mcp_mode {
-        if let Err(e) = mcp::Gateway::with_actor(manager, local_actor).run().await {
+        if let Err(e) = mcp::Gateway::with_actor(manager, local_actor)
+            .run_with_shutdown(shutdown)
+            .await
+        {
             eprintln!("rd-mcp: {e}");
             std::process::exit(1);
         }
         std::process::exit(0);
     }
+
+    #[cfg(unix)]
+    let mut unix_socket_task: Option<tokio::task::JoinHandle<()>> = None;
+
     if let Some(sock_path) = mcp_socket {
         #[cfg(unix)]
         {
@@ -220,15 +286,31 @@ async fn run(cfg: Config) -> Result<(), String> {
                 println!("LISTENING unix:{}", sock_path.display());
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
-                return mcp::Gateway::serve_unix_socket(manager, local_actor, &sock_path).await;
+                let res = mcp::Gateway::serve_unix_socket_with_shutdown(
+                    manager.clone(),
+                    local_actor,
+                    &sock_path,
+                    shutdown,
+                )
+                .await;
+                close_all_on_shutdown(&manager).await;
+                return res;
             }
             let mgr = manager.clone();
             let actor = local_actor.clone();
-            tokio::spawn(async move {
-                if let Err(e) = mcp::Gateway::serve_unix_socket(mgr, actor, &sock_path).await {
+            let sock_shutdown = shutdown.clone();
+            unix_socket_task = Some(tokio::spawn(async move {
+                if let Err(e) = mcp::Gateway::serve_unix_socket_with_shutdown(
+                    mgr,
+                    actor,
+                    &sock_path,
+                    sock_shutdown,
+                )
+                .await
+                {
                     tracing::error!(error = %e, "MCP Unix socket server exited");
                 }
-            });
+            }));
         }
         #[cfg(not(unix))]
         {
@@ -247,10 +329,20 @@ async fn run(cfg: Config) -> Result<(), String> {
     println!("LISTENING {local}");
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    let router = http::router(manager);
-    if let Some(acceptor) = tls_acceptor {
-        tls::serve_tls(listener, router, acceptor).await
+    let router = http::router_with_shutdown(manager.clone(), shutdown.clone());
+    let server_res = if let Some(acceptor) = tls_acceptor {
+        tls::serve_tls_with_shutdown(listener, router, acceptor, shutdown.clone()).await
     } else {
-        axum::serve(listener, router).await.map_err(|e| e.to_string())
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .await
+            .map_err(|e| e.to_string())
+    };
+    shutdown.cancel();
+    #[cfg(unix)]
+    if let Some(handle) = unix_socket_task {
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
+    close_all_on_shutdown(&manager).await;
+    server_res
 }

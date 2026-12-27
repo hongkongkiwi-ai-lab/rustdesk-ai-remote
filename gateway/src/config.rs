@@ -129,7 +129,7 @@ pub struct Config {
     pub install_to: Option<PathBuf>,
 
     /// Serve the tools over MCP on stdio instead of HTTP. No token is needed; `--listen` is unused.
-    #[arg(long, conflicts_with = "mcp_http")]
+    #[arg(long, conflicts_with_all = ["http", "mcp_http", "mcp_socket"])]
     pub mcp: bool,
 
     /// Serve MCP over Streamable HTTP at `--mcp-path` (default `/mcp`) on `--listen`.
@@ -143,7 +143,7 @@ pub struct Config {
 
     /// Optional Unix domain socket path (mode 0600) serving MCP JSON-RPC for local multi-client access
     /// without binding a TCP port (Unix only).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "mcp")]
     pub mcp_socket: Option<PathBuf>,
 
     /// Optional path for content-free rotating step trace JSONL (`steps.jsonl`, mode 0600, 2 MiB rotation).
@@ -151,10 +151,16 @@ pub struct Config {
     #[arg(long)]
     pub step_trace: Option<PathBuf>,
 
-    /// Allowed `Host` headers for Streamable HTTP MCP (comma-separated, e.g. `rd-mcp:8090,localhost`).
+    /// Allowed `Host` headers for HTTP/Streamable HTTP MCP (comma-separated, e.g. `rd-mcp:8090,localhost`).
     /// When omitted and bound to loopback, defaults to loopback hosts; use `*` behind a trusted proxy.
     #[arg(long, value_delimiter = ',')]
     pub allowed_hosts: Vec<String>,
+
+    /// Allowed `Origin` headers for browser requests (comma-separated, e.g. `https://app.example.com,http://localhost:*`).
+    /// On non-loopback binds, requests with an `Origin` header are rejected unless matched by `--allowed-origins`
+    /// or `--allowed-hosts` (use `*` to explicitly disable `Origin` validation).
+    #[arg(long, value_delimiter = ',')]
+    pub allowed_origins: Vec<String>,
 
     /// Bind stdio `--mcp` mode to a named `[[agents]]` policy from `--config`.
     #[arg(long)]
@@ -424,6 +430,7 @@ struct FileConfig {
     mcp_socket: Option<PathBuf>,
     step_trace: Option<PathBuf>,
     allowed_hosts: Option<Vec<String>>,
+    allowed_origins: Option<Vec<String>>,
     auto_reconnect: Option<bool>,
     max_reconnect_attempts: Option<u32>,
     reconnect_backoff_ms: Option<u64>,
@@ -528,6 +535,12 @@ impl Config {
     }
 
     fn validate_extra(&self) -> Result<(), String> {
+        if self.mcp && (self.http || self.mcp_http || self.mcp_socket.is_some()) {
+            return Err(
+                "--mcp (stdio mode) cannot be combined with --http, --mcp-http, or --mcp-socket"
+                    .into(),
+            );
+        }
         if let Some(q) = self.screenshot_quality {
             if !(1..=100).contains(&q) {
                 return Err("screenshot_quality must be between 1 and 100".into());
@@ -651,6 +664,9 @@ impl Config {
         }
         if let (Some(v), false) = (file.allowed_hosts, from_cli("allowed_hosts")) {
             self.allowed_hosts = v;
+        }
+        if let (Some(v), false) = (file.allowed_origins, from_cli("allowed_origins")) {
+            self.allowed_origins = v;
         }
         if let (Some(v), false) = (file.auto_reconnect, from_cli("auto_reconnect")) {
             self.auto_reconnect = v;
@@ -1122,5 +1138,29 @@ mod tests {
 
         // --listen conflicts with --host / --port
         assert!(Config::try_parse_from(["rd-mcp", "--listen", "127.0.0.1:8090", "--port", "9090"]).is_err());
+    }
+
+    #[test]
+    fn mcp_stdio_rejects_http_and_socket_combos() {
+        assert!(Config::try_parse_from(["rd-mcp", "--mcp", "--http"]).is_err());
+        assert!(Config::try_parse_from(["rd-mcp", "--mcp", "--mcp-http"]).is_err());
+        assert!(Config::try_parse_from(["rd-mcp", "--mcp", "--mcp-socket", "/tmp/rd.sock"]).is_err());
+
+        // Also verify validate_extra rejects programmatically constructed combos.
+        let mut cfg = Config::try_parse_from(["rd-mcp"]).unwrap();
+        cfg.mcp = true;
+        cfg.http = true;
+        let err = cfg.validate_extra().unwrap_err();
+        assert!(err.contains("--mcp"), "unexpected error: {err}");
+
+        let mut cfg = Config::try_parse_from(["rd-mcp"]).unwrap();
+        cfg.mcp = true;
+        cfg.mcp_http = true;
+        assert!(cfg.validate_extra().is_err());
+
+        let mut cfg = Config::try_parse_from(["rd-mcp"]).unwrap();
+        cfg.mcp = true;
+        cfg.mcp_socket = Some(PathBuf::from("/tmp/rd.sock"));
+        assert!(cfg.validate_extra().is_err());
     }
 }

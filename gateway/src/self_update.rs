@@ -319,12 +319,14 @@ pub async fn run(opts: SelfUpdateOptions, out: &mut dyn std::io::Write) -> Resul
         attempt.follow()
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(redirect_policy)
-        .user_agent(format!("rd-mcp/{}", crate::VERSION))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = crate::proxy::apply_proxy(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(redirect_policy)
+            .user_agent(format!("rd-mcp/{}", crate::VERSION)),
+    )?
+    .build()
+    .map_err(|e| format!("HTTP client error: {e}"))?;
 
     let meta_url = release_metadata_url(&opts);
     let _ = writeln!(out, "Checking for updates from {meta_url}...");

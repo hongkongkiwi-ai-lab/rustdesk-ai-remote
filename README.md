@@ -121,10 +121,14 @@ rd-mcp --mcp --config rd-mcp.toml --agent qa-bot   # enforce a specific [[agents
 ### Streamable HTTP MCP (`--mcp-http`)
 
 ```bash
-export RDAI_TOKEN="$(openssl rand -hex 32)"
+export RDAI_TOKEN="$(openssl rand -hex 32)"   # or MCP_API_KEY / --api-key
+rd-mcp --http --mcp-http --host 127.0.0.1 --port 8090
+# Equivalent with --listen:
 rd-mcp --http --mcp-http --listen 127.0.0.1:8090
 rd-mcp --mcp-config --mcp-http --listen 127.0.0.1:8090
 ```
+
+Both `/health` and `/healthz` return unauthenticated liveness JSON (`{"status":"ok","version":"..."}`), and Streamable HTTP MCP is served at `/mcp` (configurable via `--mcp-path`).
 
 Produces:
 
@@ -177,7 +181,7 @@ All endpoints except `/healthz` (and `/metrics` when `--metrics-public` is set) 
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/healthz` | Unauthenticated liveness probe (`{"status":"ok","version":"..."}`) |
+| `GET` | `/health`, `/healthz` | Unauthenticated liveness probe (`{"status":"ok","version":"..."}`) |
 | `GET` | `/metrics` | Prometheus 0.0.4 metrics (active sessions, inputs, screenshots, reconnects, denials) |
 | `GET` | `/events` | Real-time SSE stream of session lifecycle & state-change events (scoped by agent) |
 | `ANY` | `/mcp` | Streamable HTTP MCP transport (enabled by `--mcp-http` / `mcp_http = true`) |
@@ -238,8 +242,31 @@ Set `--rustdesk-api-url https://rustdesk.example.com` (or `rustdesk_api_url` in 
 Serve HTTPS directly without a reverse proxy:
 
 ```bash
-rd-mcp --http --mcp-http --listen 0.0.0.0:8443 --tls-cert /etc/rd-mcp/cert.pem --tls-key /etc/rd-mcp/key.pem
+rd-mcp --http --mcp-http --host 0.0.0.0 --port 8443 --tls-cert /etc/rd-mcp/cert.pem --tls-key /etc/rd-mcp/key.pem
 ```
+
+### Outbound Proxy Support
+
+All outbound HTTP requests from `rd-mcp` (approval webhooks, RustDesk Server Pro API, decision-model downloads/endpoints, and `--self-update`) support unified HTTP, HTTPS, and SOCKS (`http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`) proxy configuration.
+
+**Precedence:**
+1. Explicit CLI flags: `--proxy <URL>` and `--no-proxy <LIST>` (highest priority; overrides all proxy environment variables).
+2. `MCP_PROXY` environment variable (overrides standard proxy env vars).
+3. Standard environment variables (case-insensitive, uppercase checked before lowercase): `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, and `NO_PROXY`.
+
+```bash
+# Via CLI flags (works with --mcp, --http --mcp-http, --self-update, etc.)
+rd-mcp --mcp --proxy socks5h://127.0.0.1:1080 --no-proxy localhost,127.0.0.1
+
+# Via environment variables
+export MCP_PROXY="http://user:pass@proxy.example.com:8080"
+export NO_PROXY="localhost,127.0.0.1,.internal"
+rd-mcp --http --mcp-http --host 127.0.0.1 --port 8090
+```
+
+- **Override warning:** When both `--proxy` and any proxy environment variable are set, or both `--no-proxy` and `NO_PROXY`/`no_proxy` are set, `rd-mcp` prints a warning to `stderr` (never `stdout`, preserving stdio MCP JSON-RPC framing) listing the overridden variable names.
+- **Credential redaction:** Embedded `user:pass@` credentials in proxy URLs are always redacted to `***@` in warnings and error messages.
+- **Self-signed proxy TLS:** Set `MCP_PROXY_INSECURE=1` only if you must accept invalid TLS certificates on a corporate MITM proxy.
 
 ---
 

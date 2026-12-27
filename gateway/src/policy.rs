@@ -419,7 +419,8 @@ pub(crate) async fn read_capped_bytes(
 }
 
 /// Call an approval webhook before allowing a sensitive action (`{"approved": true}` required).
-/// Redirects and environment proxies are disabled and the response body is capped at 64 KiB.
+/// Redirects are disabled and the response body is capped at 64 KiB; outbound proxy follows
+/// CLI (`--proxy`/`--no-proxy`) and environment proxy configuration.
 pub async fn check_approval_webhook(
     webhook_url: &str,
     actor: &AgentIdentity,
@@ -431,12 +432,13 @@ pub async fn check_approval_webhook(
     static WEBHOOK_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
     let client = WEBHOOK_CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .map_err(|e| e.to_string())
+            crate::proxy::apply_proxy(
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none()),
+            )?
+            .build()
+            .map_err(|e| e.to_string())
         })
         .as_ref()
         .map_err(|e| ApiError::internal(format!("approval client error: {e}")))?;

@@ -174,3 +174,82 @@ fn doctor_reports_the_device_store() {
     assert!(!key.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn proxy_override_warning_goes_to_stderr_never_stdout() {
+    let dir = install_dir(5, false);
+    let mut cmd = Command::new(dir.join("rd-mcp"));
+    for var in [
+        "RDAI_TOKEN",
+        "MCP_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "SOCKS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "socks_proxy",
+        "no_proxy",
+    ] {
+        cmd.env_remove(var);
+    }
+    let out = output_retry(
+        cmd.args(["--mcp-config", "--proxy", "http://cli-user:cli-secret@127.0.0.1:8080"])
+            .env("HTTPS_PROXY", "http://env-user:env-secret@127.0.0.1:9090")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped()),
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
+    assert!(stderr.contains("Warning: --proxy (http://***@127.0.0.1:8080) overrides proxy environment variable(s): HTTPS_PROXY"), "{stderr}");
+    assert!(!stderr.contains("cli-secret") && !stderr.contains("env-secret"), "credentials leaked: {stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_endpoint_and_host_port_api_key_flags() {
+    use std::io::{BufRead, BufReader};
+    let dir = install_dir(6, true);
+    let mut child = Command::new(dir.join("rd-mcp"))
+        .args(["--http", "--mcp-http", "--host", "127.0.0.1", "--port", "0", "--api-key", "test-api-key"])
+        .env_remove("RDAI_TOKEN")
+        .env_remove("MCP_API_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rd-mcp");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("read LISTENING line");
+    let addr = line
+        .trim()
+        .strip_prefix("LISTENING ")
+        .unwrap_or_else(|| panic!("expected LISTENING line, got: {line:?}"))
+        .to_string();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let health = client.get(format!("http://{addr}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    let body: Value = health.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+
+    let unauth = client.get(format!("http://{addr}/sessions")).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let authed = client
+        .get(format!("http://{addr}/sessions"))
+        .bearer_auth("test-api-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), 200);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

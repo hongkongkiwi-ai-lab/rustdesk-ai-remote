@@ -18,6 +18,7 @@ pub mod manager;
 pub mod metrics;
 pub mod ocr;
 pub mod policy;
+pub mod proxy;
 pub mod recording;
 pub mod rustdesk_api;
 pub mod self_update;

@@ -126,7 +126,9 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .layer(middleware::from_fn_with_state(manager.clone(), auth))
         .with_state(manager.clone());
 
-    let mut public = Router::new().route("/healthz", get(healthz));
+    let mut public = Router::new()
+        .route("/health", get(healthz))
+        .route("/healthz", get(healthz));
     if cfg.metrics_public {
         public = public.route("/metrics", get(metrics_endpoint));
     }

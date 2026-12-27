@@ -164,9 +164,26 @@ pub struct Config {
     #[arg(long, default_value = "127.0.0.1:8090")]
     pub listen: SocketAddr,
 
-    /// Bearer token for the control API. Read from the environment variable RDAI_TOKEN.
-    #[arg(long, env = "RDAI_TOKEN", default_value = "", hide_env_values = true)]
+    /// HTTP control API bind host/IP (alternative to `--listen`; e.g. `127.0.0.1`, `0.0.0.0`, `localhost`, `::1`).
+    #[arg(long, conflicts_with = "listen")]
+    pub host: Option<String>,
+
+    /// HTTP control API bind port (alternative to `--listen`; e.g. `8090`, or `0` for an ephemeral port).
+    #[arg(long, conflicts_with = "listen")]
+    pub port: Option<u16>,
+
+    /// Bearer token for the control API. Read from `RDAI_TOKEN` (or `MCP_API_KEY` if unset).
+    #[arg(long, alias = "api-key", env = "RDAI_TOKEN", default_value = "", hide_env_values = true)]
     pub token: String,
+
+    /// Outbound HTTP/HTTPS/SOCKS proxy URL (overrides `MCP_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`, `SOCKS_PROXY`).
+    #[arg(long, value_name = "URL")]
+    pub proxy: Option<String>,
+
+    /// Comma-separated host/domain bypass list for outbound proxy (overrides `NO_PROXY` / `no_proxy`).
+    #[arg(long, value_name = "LIST")]
+    pub no_proxy: Option<String>,
 
     /// RustDesk rendezvous server (`host` or `host:port`) used when a session is created without
     /// one and without a device. Not used for a device whose stored server is empty.
@@ -452,6 +469,8 @@ impl Config {
         let mut cfg = Config::from_arg_matches(&matches).map_err(|e| e.to_string())?;
         let from_cli = |name: &str| matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
         let Some(path) = cfg.config.clone() else {
+            cfg.apply_host_port()?;
+            cfg.apply_env_fallbacks();
             cfg.apply_decision_cli_overrides(&from_cli)?;
             cfg.apply_default_client_command()?;
             cfg.check_client_command()?;
@@ -467,12 +486,45 @@ impl Config {
             return Err(format!("--config {}: [server] key contains a NUL byte", path.display()));
         }
         cfg.apply_file(file, &from_cli);
+        cfg.apply_host_port()?;
+        cfg.apply_env_fallbacks();
         cfg.apply_decision_cli_overrides(&from_cli)?;
         cfg.ws_ports().map_err(|e| format!("--config {}: {e}", path.display()))?;
         cfg.apply_default_client_command()?;
         cfg.check_client_command()?;
         cfg.validate_extra()?;
         Ok(cfg)
+    }
+
+    fn apply_host_port(&mut self) -> Result<(), String> {
+        let mut ip = self.listen.ip();
+        let mut port = self.listen.port();
+        if let Some(raw_host) = self.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+            ip = if unbracketed.eq_ignore_ascii_case("localhost") {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| format!("--host {raw_host:?}: expected an IP address or 'localhost'"))?
+            };
+        }
+        if let Some(p) = self.port {
+            port = p;
+        }
+        self.listen = SocketAddr::new(ip, port);
+        Ok(())
+    }
+
+    fn apply_env_fallbacks(&mut self) {
+        if self.token.trim().is_empty() {
+            if let Ok(key) = std::env::var("MCP_API_KEY") {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() {
+                    self.token = trimmed.to_string();
+                }
+            }
+        }
     }
 
     fn validate_extra(&self) -> Result<(), String> {
@@ -1034,5 +1086,41 @@ mod tests {
         assert!(toml::from_str::<FileConfig>("idle_lease_s = -1").is_err());
         assert!(toml::from_str::<FileConfig>("bind = \"nope\"").is_err());
         assert!(toml::from_str::<FileConfig>("").unwrap().server.is_none());
+    }
+
+    #[test]
+    fn proxy_host_port_and_api_key_flags_parse() {
+        let mut cfg = Config::try_parse_from([
+            "rd-mcp",
+            "--http",
+            "--mcp-http",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9090",
+            "--api-key",
+            "secret-key",
+            "--proxy",
+            "socks5h://127.0.0.1:1080",
+            "--no-proxy",
+            "localhost,127.0.0.1",
+        ])
+        .unwrap();
+        cfg.apply_host_port().unwrap();
+        assert_eq!(cfg.listen.to_string(), "0.0.0.0:9090");
+        assert_eq!(cfg.token, "secret-key");
+        assert_eq!(cfg.proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert_eq!(cfg.no_proxy.as_deref(), Some("localhost,127.0.0.1"));
+
+        let mut local_cfg = Config::try_parse_from(["rd-mcp", "--host", "localhost", "--port", "0"]).unwrap();
+        local_cfg.apply_host_port().unwrap();
+        assert_eq!(local_cfg.listen.to_string(), "127.0.0.1:0");
+
+        let mut v6_cfg = Config::try_parse_from(["rd-mcp", "--host", "::1", "--port", "8091"]).unwrap();
+        v6_cfg.apply_host_port().unwrap();
+        assert_eq!(v6_cfg.listen.to_string(), "[::1]:8091");
+
+        // --listen conflicts with --host / --port
+        assert!(Config::try_parse_from(["rd-mcp", "--listen", "127.0.0.1:8090", "--port", "9090"]).is_err());
     }
 }

@@ -7,6 +7,7 @@ fn main() {
         eprintln!("rd-mcp: {e}");
         std::process::exit(2);
     });
+    rd_mcp::proxy::init_cli_overrides(cfg.proxy.clone(), cfg.no_proxy.clone());
     if let Some(sock_path) = cfg.mcp_stdio.clone() {
         #[cfg(unix)]
         {

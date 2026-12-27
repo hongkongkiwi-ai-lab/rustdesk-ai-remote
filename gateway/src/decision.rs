@@ -510,11 +510,13 @@ pub async fn download_model(
         .trim_end_matches('/');
     let hf_token = std::env::var("HF_TOKEN").ok().filter(|v| !v.trim().is_empty());
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .user_agent(format!("rd-mcp/{}", crate::VERSION))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = crate::proxy::apply_proxy(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .user_agent(format!("rd-mcp/{}", crate::VERSION)),
+    )?
+    .build()
+    .map_err(|e| format!("HTTP client error: {e}"))?;
 
     let tree_url = format!("{base}/api/models/{hf_repo}/tree/main");
     let mut tree_req = client.get(&tree_url);
@@ -691,11 +693,13 @@ impl DecisionClient {
         }
         cfg.validate()?;
         let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 30_000));
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .user_agent(format!("rd-mcp/{}", crate::VERSION))
-            .build()
-            .map_err(|e| format!("decision_model HTTP client error: {e}"))?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .user_agent(format!("rd-mcp/{}", crate::VERSION)),
+        )?
+        .build()
+        .map_err(|e| format!("decision_model HTTP client error: {e}"))?;
         let protocol = match cfg.provider {
             DecisionProvider::TypeSafe | DecisionProvider::Local => WireProtocol::JevSystemOne,
             DecisionProvider::OpenAi => WireProtocol::OpenAiChat,

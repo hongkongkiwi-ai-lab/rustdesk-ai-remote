@@ -49,11 +49,13 @@ impl RustDeskApiClient {
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             return Err("rustdesk_api_url must start with http:// or https://".into());
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("cannot initialize HTTP client: {e}"))?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none()),
+        )?
+        .build()
+        .map_err(|e| format!("cannot initialize HTTP client: {e}"))?;
         Ok(Self {
             base_url: trimmed,
             http,
